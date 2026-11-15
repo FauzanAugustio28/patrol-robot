@@ -1,0 +1,27 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Build PC Controller",
+            "type": "shell",
+            "command": "g++",
+            "args": [
+                "-std=c++17", "-O2", "-Wall", "-Wextra",
+                "src/main.cpp", "src/input.cpp",
+                "-o", "pc_controller"
+            ],
+            "options": { "cwd": "${workspaceFolder}" },
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "Run PC Controller",
+            "type": "shell",
+            "command": "./pc_controller",
+            "options": { "cwd": "${workspaceFolder}" },
+            "dependsOn": "Build PC Controller",
+            "presentation": { "reveal": "always", "panel": "dedicated", "focus": true, "clear": true },
+            "problemMatcher": []
+        }
+    ]
+}
