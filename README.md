@@ -50,7 +50,7 @@ Semua paket memakai struct packed *little-endian* dengan checksum `chk` berupa X
 
 - **OS & Middleware:** Ubuntu 24.04 LTS + ROS 2 Jazzy (`colcon`, `ament_cmake`, `rosdep`).
 - **Dependensi ROS 2 (sesuai `package.xml` & `CMakeLists.txt`):**
-  - `rclcpp`, `geometry_msgs`, `sensor_msgs`, `nav_msgs`, `std_msgs`, `std_srvs`, `tf2_ros`.
+  - `rclcpp`, `geometry_msgs`, `sensor_msgs`, `nav_msgs`, `std_msgs`, `std_srvs`, `tf2_ros`, `launch`, `launch_ros`.
   - Test/lint: `ament_lint_auto`, `ament_lint_common`.
 - **Firmware:** STM32CubeIDE (untuk mem-build dan mem-flash proyek `firmware/PatrolSTM` ke board STM32F407VGTX melalui ST-LINK).
 
@@ -73,30 +73,28 @@ Semua paket memakai struct packed *little-endian* dengan checksum `chk` berupa X
    source install/setup.bash
    ```
 
-3. **Sesuaikan konfigurasi hardware & flash firmware STM32:**
-   - Buka `firmware/PatrolSTM/Core/Inc/config.h` lalu sesuaikan `NET_IP`, `NET_SUBNET`, `NET_GATEWAY`, dan `PC_IP` (default kode: `192.168.0.50` untuk STM32 dan `192.168.0.28` untuk PC), serta parameter fisik/sensor bila berbeda.
-   - Buka folder `firmware/PatrolSTM` di **STM32CubeIDE**, build proyek, lalu flash ke board STM32F407 melalui ST-LINK.
+3. **Sesuaikan konfigurasi hardware & flash firmware STM32 (cukup sekali saat setup):**
+   - Jika jaringan atau fisik robot berbeda dari default (`NET_IP=192.168.0.50`, `PC_IP=192.168.0.28`), sesuaikan nilainya di `firmware/PatrolSTM/Core/Inc/config.h`.
+   - Buka `firmware/PatrolSTM` di **STM32CubeIDE**, build proyek, lalu flash ke STM32F407 melalui ST-LINK, dan pastikan Ethernet PC berada pada subnet yang sama dengan STM32.
 
-4. **Atur IP antarmuka Ethernet PC agar satu subnet dengan STM32:**
-   Ganti `<INTERFACE_LAN>` dan `<IP_PC>/<PREFIX>` sesuai konfigurasi `PC_IP` di `config.h` (misalnya `192.168.0.28/24`).
+4. **Jalankan seluruh node dengan satu perintah:**
    ```bash
-   sudo ip addr add <IP_PC>/<PREFIX> dev <INTERFACE_LAN>
+   source /opt/ros/jazzy/setup.bash
+   source ~/patrol_ws/install/setup.bash
+   ros2 launch patrol_bridge patrol.launch.py
+   ```
+   Atau jika ingin menjalankan satu per satu di terminal terpisah (menggunakan nilai default `stm_ip=192.168.0.50` dan `manual_dev=/dev/input/js0`):
+   ```bash
+   ros2 run patrol_bridge patrol_bridge_node
+   ros2 run patrol_teleop patrol_teleop_node
    ```
 
-5. **Jalankan node ROS 2 (buka terminal terpisah untuk tiap node, pastikan sudah `source install/setup.bash`):**
-   ```bash
-   # Terminal 1 - Bridge UDP <-> STM32 (ganti <IP_STM32> jika berbeda dari 192.168.0.50)
-   ros2 run patrol_bridge patrol_bridge_node --ros-args -p stm_ip:=<IP_STM32>
-   ```
-   ```bash
-   # Terminal 2 - Teleop kontroler manual (ganti <DEV_JOYSTICK> jika bukan /dev/input/js0)
-   ros2 run patrol_teleop patrol_teleop_node --ros-args -p manual_dev:=<DEV_JOYSTICK>
-   ```
-   ```bash
-   # Terminal 3 (opsional) - Integrator GPS + IMU/Heading + EKF
-   ros2 run patrol_bridge patrol_integrator_node
-   ```
-   *(Jika ukuran roda/lebar lintasan berbeda dari default `0.05` m dan `0.30` m, berikan parameter `-p wheel_radius:=<R> -p track_width:=<W>` yang sama pada `patrol_bridge_node` dan `patrol_teleop_node`.)*
+   **Opsi parameter (hanya jika konfigurasi hardware berbeda dari default):**
+   - Ganti IP STM32, device joystick, ukuran roda/lintasan, atau matikan integrator saat launch:
+     ```bash
+     ros2 launch patrol_bridge patrol.launch.py stm_ip:=<IP_STM32> manual_dev:=<DEV_JOYSTICK> wheel_radius:=<R> track_width:=<W> use_integrator:=false
+     ```
+   - Atau jalankan integrator secara terpisah: `ros2 run patrol_bridge patrol_integrator_node`.
 
 ---
 
@@ -118,6 +116,8 @@ patrol_ws/
 │   └── patrol_bridge/
 │       ├── CMakeLists.txt
 │       ├── package.xml
+│       ├── launch/
+│       │   └── patrol.launch.py
 │       ├── include/patrol_bridge/
 │       │   ├── integrator.hpp
 │       │   ├── protocol.h
