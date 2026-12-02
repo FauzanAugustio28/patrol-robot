@@ -30,7 +30,20 @@ ament_target_dependencies(
   tf2_ros
 )
 
-install(TARGETS patrol_bridge_node
+add_executable(patrol_integrator_node src/patrol_integrator_node.cpp)
+target_include_directories(patrol_integrator_node PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
+target_compile_features(patrol_integrator_node PUBLIC cxx_std_17)
+ament_target_dependencies(
+  patrol_integrator_node
+  rclcpp
+  sensor_msgs
+  nav_msgs
+  std_msgs
+)
+
+install(TARGETS patrol_bridge_node patrol_integrator_node
   DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
