@@ -1,0 +1,33 @@
+# ROS 2 workspace artifacts
+build/
+install/
+log/
+
+# STM32CubeIDE / Eclipse build & workspace metadata
+firmware/Patrol/
+firmware/**/Debug/
+firmware/**/Release/
+**/.metadata/
+*.o
+*.d
+*.su
+*.cyclo
+*.elf
+*.bin
+*.hex
+*.map
+*.list
+
+# Archives, editor & OS temporary files
+*.zip
+*.tar.gz
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Environment & credentials
+.env
+*.pem
+*.key
+.git-credentials
