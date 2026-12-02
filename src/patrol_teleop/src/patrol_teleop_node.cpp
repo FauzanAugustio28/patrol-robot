@@ -65,7 +65,7 @@ public:
     auto_cli_   = create_client<std_srvs::srv::Trigger>("patrol/set_auto");
     manual_cli_ = create_client<std_srvs::srv::Trigger>("patrol/set_manual");
 
-    timer_ = create_wall_timer(20ms, [this]() { tick(); });   // 50 Hz
+    timer_ = create_wall_timer(20ms, [this]() { tick(); });
 
     RCLCPP_INFO(get_logger(), "==========================================");
     RCLCPP_INFO(get_logger(), " Patrol Teleop (Mode Manual) Aktif");
@@ -97,7 +97,7 @@ private:
     prev_auto_   = in.btnAuto;
     prev_manual_ = in.btnManual;
 
-    // Gerak: diterbitkan saat kontrol manual aktif; saat dilepas kirim nol 200 ms agar langsung berhenti.
+    // Terbitkan Twist nol sesaat saat kontrol dilepas agar berhenti tanpa menunggu timeout.
     geometry_msgs::msg::Twist t;
     if (in.manualActive) {
       t.linear.x  = in.v * v_max_;
@@ -108,7 +108,7 @@ private:
         "[PUB /cmd_vel] Kontrol manual aktif -> lin=%.2f m/s, ang=%.2f rad/s",
         t.linear.x, t.angular.z);
     } else if (now < stop_until_) {
-      cmd_pub_->publish(t);   // Twist nol
+      cmd_pub_->publish(t);
     }
   }
 

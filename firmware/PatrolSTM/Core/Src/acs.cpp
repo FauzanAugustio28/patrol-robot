@@ -1,10 +1,3 @@
-/*
- * acs.cpp
- *
- *  Created on: Nov 11, 2026
- *      Author: august
- */
-
 #include "acs.h"
 #include "config.h"
 
@@ -66,7 +59,7 @@ void Acs::update(uint32_t now)
     if (!ready_ || (now - tLast_) < ACS_PERIOD_MS) { return; }
     tLast_ = now;
     for (int i = 0; i < CH_COUNT; i++) {
-        float avg   = readAverage(kChannel[i], ACS_SAMPLES);   /* rata-rata menekan riak PWM 20 kHz */
+        float avg   = readAverage(kChannel[i], ACS_SAMPLES);   /* rata-rata menekan riak PWM */
         filtRaw_[i] += ACS_FILTER_ALPHA * (avg - filtRaw_[i]);
         raw_[i]      = (uint16_t)(filtRaw_[i] + 0.5f);
     }

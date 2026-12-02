@@ -1,4 +1,3 @@
-// input.cpp - Linux: pembaca input kontroler manual (/dev/input/jsN)
 #include "input.h"
 
 #include <algorithm>

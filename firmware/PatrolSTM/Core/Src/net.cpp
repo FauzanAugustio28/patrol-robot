@@ -87,7 +87,7 @@ bool netConfigure(void)
     info.dhcp = NETINFO_STATIC;
     wizchip_setnetinfo(&info);
 
-    /* Timeout ARP/TX: 2 x 20 ms = 40 ms (< 50 ms periode telemetri) */
+    /* Timeout ARP/TX harus lebih singkat dari periode telemetri */
     wiz_NetTimeout_t to;
     to.retry_cnt  = 1;
     to.time_100us = 200;

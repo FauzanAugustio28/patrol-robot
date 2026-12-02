@@ -55,8 +55,8 @@ public:
     stm_ip_         = declare_parameter<std::string>("stm_ip", "192.168.0.50");
     cmd_port_       = declare_parameter<int>("cmd_port", 5000);
     const int telem = declare_parameter<int>("telem_port", 5001);
-    wheel_radius_   = declare_parameter<double>("wheel_radius", 0.05);     // GANTI: radius roda (m), tebakan
-    track_width_    = declare_parameter<double>("track_width", 0.30);      // GANTI: jarak roda kiri-kanan (m), tebakan
+    wheel_radius_   = declare_parameter<double>("wheel_radius", 0.05);
+    track_width_    = declare_parameter<double>("track_width", 0.30);
     counts_per_rev_ = declare_parameter<double>("counts_per_rev", 537.6);  // = ENC_COUNTS_PER_REV di config.h
     rpm_target_     = declare_parameter<double>("rpm_target", 100.0);      // = RPM_TARGET di config.h
     cmd_timeout_    = declare_parameter<double>("cmd_vel_timeout", 0.5);
@@ -128,7 +128,7 @@ public:
         res->message = "BTN_MANUAL dikirim";
       });
 
-    tx_timer_ = create_wall_timer(20ms, [this]() { sendCmd(); });   // 50 Hz, menjaga failsafe firmware
+    tx_timer_ = create_wall_timer(20ms, [this]() { sendCmd(); });   // menjaga failsafe firmware
     rx_timer_ = create_wall_timer(5ms,  [this]() { pollTelem(); });
 
     RCLCPP_INFO(get_logger(), "==========================================");
@@ -231,7 +231,7 @@ private:
       m.angular_velocity.z = t.gz_dps10 * 0.1 * kDeg2Rad;
       m.linear_acceleration.x = t.ax_cmps2 * 0.01;
       m.linear_acceleration.y = t.ay_cmps2 * 0.01;
-      for (int i : {0, 4, 8}) {          // kovarians tebakan awal, belum diukur
+      for (int i : {0, 4, 8}) {          // kovarians default sebelum kalibrasi
         m.orientation_covariance[i] = 0.01;
         m.angular_velocity_covariance[i] = 0.01;
         m.linear_acceleration_covariance[i] = 0.1;
@@ -299,7 +299,6 @@ private:
       }
     }
 
-    // ---- RPM roda (FL, RL, FR, RR), arus, status ----
     std_msgs::msg::Float32MultiArray rpm;
     rpm.data.resize(4);
     for (int i = 0; i < 4; i++) { rpm.data[i] = static_cast<float>(t.rpm10[i]) * 0.1f; }

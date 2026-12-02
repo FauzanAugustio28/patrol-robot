@@ -14,8 +14,8 @@ void Motor::drive(int16_t pwm)
     if (pwm > PWM_MAX)  { pwm = PWM_MAX; }
     if (pwm < -PWM_MAX) { pwm = -PWM_MAX; }
 
-    uint32_t chFwd = reverse_ ? chL_ : chR_;     /* kanal "maju"   */
-    uint32_t chBwd = reverse_ ? chR_ : chL_;     /* kanal "mundur" */
+    uint32_t chFwd = reverse_ ? chL_ : chR_;
+    uint32_t chBwd = reverse_ ? chR_ : chL_;
 
     if (pwm > 0) {
         analogWrite(htim_, chBwd, 0);

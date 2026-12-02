@@ -2,8 +2,8 @@
  * app.cpp - aplikasi test (dipanggil dari main.c buatan CubeMX)
  *
  * Motor HANYA dikontrol dari PC (kontrol manual / auto) lewat UDP + W5500.
- *  - PC -> STM32 : CmdPacket (v, w)           port CMD_PORT, 50 Hz
- *  - STM32 -> PC : TelemPacket (RPM 4 roda + IMU + arus ACS) port TELEM_PORT, 20 Hz
+ *  - PC -> STM32 : CmdPacket (v, w)           port CMD_PORT
+ *  - STM32 -> PC : TelemPacket (RPM 4 roda + IMU + arus ACS) port TELEM_PORT
  * Failsafe: tanpa perintah > CMD_TIMEOUT_MS, link putus, atau MCU hang (IWDG) -> motor berhenti.
  */
 #include <math.h>
@@ -73,12 +73,12 @@ static float    g_autoYaw    = 0.0f;          /* yaw (gyro) yang dijaga saat AUT
 static bool     g_mHold      = false;         /* heading hold manual: target sudah diambil */
 static float    g_mTarget    = 0.0f;
 static uint32_t g_tPid       = 0;
-static int32_t  g_cnt[NUM_WHEEL]  = {0, 0, 0, 0};     /* hitungan encoder terbaru */
-static float    g_rpm[NUM_WHEEL]  = {0, 0, 0, 0};     /* RPM terukur (jendela RPM_WINDOW_SAMPLES) */
-static float    g_tgt[NUM_WHEEL]  = {0, 0, 0, 0};     /* target RPM */
-static float    g_pidI[NUM_WHEEL] = {0, 0, 0, 0};     /* integrator PID (PWM) */
-static int8_t   g_sgn[NUM_WHEEL]  = {0, 0, 0, 0};     /* arah target terakhir */
-static int16_t  g_pwm[NUM_WHEEL]  = {0, 0, 0, 0};     /* PWM keluaran PID */
+static int32_t  g_cnt[NUM_WHEEL]  = {0, 0, 0, 0};
+static float    g_rpm[NUM_WHEEL]  = {0, 0, 0, 0};
+static float    g_tgt[NUM_WHEEL]  = {0, 0, 0, 0};
+static float    g_pidI[NUM_WHEEL] = {0, 0, 0, 0};
+static int8_t   g_sgn[NUM_WHEEL]  = {0, 0, 0, 0};
+static int16_t  g_pwm[NUM_WHEEL]  = {0, 0, 0, 0};
 static int32_t  g_hCnt[NUM_WHEEL][RPM_WINDOW_SAMPLES + 1];
 static uint32_t g_hT[RPM_WINDOW_SAMPLES + 1];
 static uint8_t  g_hIdx = 0, g_hFill = 0;
@@ -88,8 +88,8 @@ static void iwdgStart(void)
     DBGMCU->APB1FZ |= DBGMCU_APB1_FZ_DBG_IWDG_STOP;    /* jeda watchdog saat halt di debugger */
     IWDG->KR = 0x0000CCCCU;                            /* aktifkan IWDG + LSI */
     IWDG->KR = 0x00005555U;
-    IWDG->PR = 3U;                                     /* LSI / 32 (~1 kHz) */
-    IWDG->RLR = 1500U;                                 /* ~1.0..1.5 detik */
+    IWDG->PR = 3U;                                     /* LSI / 32 */
+    IWDG->RLR = 1500U;                                 /* timeout ~1..1.5 detik tergantung toleransi LSI */
     for (uint32_t g = 0; g < 100000U && (IWDG->SR & (IWDG_SR_PVU | IWDG_SR_RVU)) != 0U; g++) { }
     IWDG->KR = 0x0000AAAAU;
 }

@@ -30,8 +30,8 @@
                                           * 0 = proporsional (input penuh = RPM_TARGET) */
 #define MANUAL_DEADZONE         0.15f    /* gerak input manual (0..1) di bawah ini dianggap diam */
 #define AUTO_STOP_ON_IMPACT     1        /* 1 = benturan saat AUTO -> berhenti dan kembali MANUAL */
-#define PID_PERIOD_MS           20U      /* periode loop PID RPM */
-#define RPM_WINDOW_SAMPLES      4U       /* RPM dari selisih encoder 4 x 20 ms = 80 ms (lebih halus di 100 RPM) */
+#define PID_PERIOD_MS           20U
+#define RPM_WINDOW_SAMPLES      4U       /* jendela sampel encoder untuk perataan RPM */
 #define PID_KP_LIST             { 5.0f,  5.0f,  5.0f,  5.0f  }   /* PWM per RPM galat        (FL, RL, FR, RR) */
 #define PID_KI_LIST             { 10.0f, 10.0f, 10.0f, 10.0f }   /* PWM per (RPM x detik)    (FL, RL, FR, RR) */
 #define PID_FF_LIST             { 12.0f, 12.0f, 12.0f, 12.0f }   /* feedforward: PWM per RPM (FL, RL, FR, RR) */
@@ -55,7 +55,7 @@
 #define ENC_PPR                 7.0f
 #define GEAR_RATIO              19.2f
 #define ENC_DECODE_X            4.0f
-#define ENC_COUNTS_PER_REV      (ENC_PPR * ENC_DECODE_X * GEAR_RATIO)   /* 537.6 */
+#define ENC_COUNTS_PER_REV      (ENC_PPR * ENC_DECODE_X * GEAR_RATIO)
 
 /* Set 1 jika hitungan negatif saat motor maju (atau tukar kabel A/B) */
 #define ENC_FL_INVERT           1
@@ -69,16 +69,16 @@
 #define ACS_DIV_RATIO           1.0f      /* rasio pembagi tegangan di OUT (Vsensor/Vadc); 1.0 jika tanpa pembagi */
 #define ACS_SAMPLES             32U       /* sampel ADC dirata-rata per pembacaan */
 #define ACS_CAL_SAMPLES         512U      /* sampel untuk kalibrasi arus nol saat boot */
-#define ACS_PERIOD_MS           10U       /* baca sensor tiap 10 ms */
+#define ACS_PERIOD_MS           10U
 #define ACS_FILTER_ALPHA        0.25f     /* filter eksponensial 0..1 (kecil = lebih halus) */
 #define ACS1_INVERT             0         /* set 1 jika arus maju terbaca negatif */
 #define ACS2_INVERT             0
 
 /* ===================== IMU / TELEMETRI ===================== */
 #define IMU_I2C_ADDR_7BIT       0x4A     /* BNO08x: 0x4A (DI/SA0 LOW), 0x4B (HIGH) */
-#define IMU_POLL_MS             5U       /* kuras paket sensor tiap 5 ms */
-#define IMU_REPORT_US           20000UL  /* laporan sensor 50 Hz */
-#define TELEM_PERIOD_MS         50U      /* kirim telemetri 20 Hz */
+#define IMU_POLL_MS             5U
+#define IMU_REPORT_US           20000UL
+#define TELEM_PERIOD_MS         50U
 
 /* ===================== FUSI YAW: GYRO + MAGNETOMETER =====================*/
 #define MAG_MIN_STATUS          2        /* status akurasi SH-2 minimum 0..3 agar mag dipercaya (2 = medium) */
@@ -86,7 +86,7 @@
 #define MAG_MAX_GZ_DPS          45.0f    /* koreksi hanya saat robot berputar lebih lambat dari ini */
 #define MAG_GAIN                0.004f   /* koreksi per laporan*/
 #define MAG_REJECT_DEG          20.0f    /* selisih lebih besar dari ini = gangguan magnet -> ditolak */
-#define MAG_RESYNC_SAMPLES      250U     /* ditolak terus selama ini (250 x 20 ms = 5 s) -> sinkron ulang */
+#define MAG_RESYNC_SAMPLES      250U     /* ditolak berturut-turut selama ini -> sinkron ulang */
 #define HEADING_NORTH_OFFSET_DEG 0.0f    /* kalibrasi arah*/
 #define HEADING_CLOCKWISE       1        /* 1 = heading kompas (searah jarum jam, 0 = utara); 0 = berlawanan */
 

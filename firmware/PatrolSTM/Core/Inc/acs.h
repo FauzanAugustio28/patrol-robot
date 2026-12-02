@@ -15,9 +15,9 @@ public:
         for (int i = 0; i < CH_COUNT; i++) { zeroRaw_[i] = 2048.0f; filtRaw_[i] = 2048.0f; raw_[i] = 0; }
     }
 
-    void init();                 /* aktifkan ADC1, PC2/PC3 mode analog */
+    void init();
     void calibrateZero();        /* panggil saat motor DIAM: simpan offset arus nol */
-    void update(uint32_t now);   /* baca rutin tiap ACS_PERIOD_MS (dipanggil dari app_loop) */
+    void update(uint32_t now);
 
     bool     isReady() const        { return ready_; }
     uint16_t raw(int ch) const      { return (ch >= 0 && ch < CH_COUNT) ? raw_[ch] : 0U; }

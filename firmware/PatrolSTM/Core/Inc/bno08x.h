@@ -24,7 +24,7 @@ public:
 
     bool     begin();                  /* init sinkron saat boot (pakai hi2c2, auto-detect 0x4A/0x4B) */
     bool     beginStart();             /* mulai init non-blocking (aman dipanggil dari app_loop) */
-    void     poll();                   /* majukan state init / kuras paket SHTP tiap IMU_POLL_MS */
+    void     poll();                   /* majukan state init dan kuras paket SHTP */
     bool     read(ImuData &out);       /* ambil sampel terbaru (false jika belum/lama tidak ada data) */
     bool     isReady() const { return ready_; }
     bool     isBusy()  const { return state_ != ST_IDLE && state_ != ST_READY; }

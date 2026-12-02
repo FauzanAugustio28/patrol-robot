@@ -2,8 +2,8 @@
  * protocol.h - format paket UDP STM32 <-> PC (SAMA PERSIS di firmware dan program PC).
  * Semua integer little-endian, struct packed.
  *
- *  PC  -> STM32 : CmdPacket   (UDP port CMD_PORT   di STM32), 50 Hz
- *  STM32 -> PC  : TelemPacket (UDP port TELEM_PORT di PC)   , 20 Hz
+ *  PC  -> STM32 : CmdPacket   (UDP port CMD_PORT   di STM32)
+ *  STM32 -> PC  : TelemPacket (UDP port TELEM_PORT di PC)
  */
 #ifndef PROTOCOL_H
 #define PROTOCOL_H
@@ -28,8 +28,8 @@
 #pragma pack(push, 1)
 
 typedef struct {
-    uint8_t  magic0;     /* 0xAA */
-    uint8_t  magic1;     /* 0x55 */
+    uint8_t  magic0;
+    uint8_t  magic1;
     uint8_t  seq;
     int16_t  v;          /* maju(+)/mundur(-)      -1000..+1000 */
     int16_t  w;          /* putar kiri(+)/kanan(-) -1000..+1000 */
@@ -38,7 +38,7 @@ typedef struct {
                             5=FR RPWM 6=FR LPWM 7=RR RPWM 8=RR LPWM */
     uint8_t  btn;        /* bit0 BTN_MANUAL (R1), bit1 BTN_AUTO (R2): level tombol, firmware yang mendeteksi tekan */
     uint8_t  chk;        /* XOR semua byte sebelumnya */
-} CmdPacket;             /* 10 byte */
+} CmdPacket;
 
 #define BTN_MANUAL   0x01
 #define BTN_AUTO     0x02
@@ -46,8 +46,8 @@ typedef struct {
 #define MODE_AUTO    1
 
 typedef struct {
-    uint8_t  magic0;     /* 0xBB */
-    uint8_t  magic1;     /* 0x66 */
+    uint8_t  magic0;
+    uint8_t  magic1;
     uint8_t  seq;
     uint8_t  flags;
     uint32_t tick_ms;
@@ -66,7 +66,7 @@ typedef struct {
                                heading_cdeg=versi SW, gz_dps10=HAL err, ax_cmps2=alamat I2C, ay_cmps2=jumlah gagal */
     uint8_t  mode;          /* MODE_MANUAL / MODE_AUTO (mode yang sedang aktif di robot) */
     uint8_t  chk;
-} TelemPacket;           /* 54 byte */
+} TelemPacket;
 
 #pragma pack(pop)
 
