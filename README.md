@@ -20,10 +20,10 @@
                                                                             ├─ IMU BNO08x (I2C2)
                                                                             └─ Sensor Arus ACS758 (ADC1)
 
-  patrol_bridge_node (/imu/data) ─┐
-  GPS (/gps/fix, /gps/hdop)      ─┼──▶ patrol_integrator_node ──▶ /integrator/state (JSON)
-  EKF (/odometry/filtered)       ─┤                                /integrator/heading_deg
-  Heading opsional (/robot/heading)┘
+  patrol_bridge_node (/imu/data, /odom) ─┐
+  GPS (/gps/fix, /gps/hdop)             ─┼──▶ patrol_integrator_node ──▶ /integrator/state (JSON)
+  EKF (/odometry/filtered)              ─┤                                /integrator/heading_deg
+  Heading opsional (/robot/heading)     ─┘
 ```
 
 ### Alur Data & Topik ROS 2
@@ -33,10 +33,10 @@
 - **`patrol_bridge_node`** (package `patrol_bridge`):
   - **Subscribe:** `cmd_vel` (`geometry_msgs/msg/Twist`), `patrol/diag` (`std_msgs/msg/UInt8`, nilai `1..8` untuk uji satu kanal PWM).
   - **Service Server:** `patrol/set_manual`, `patrol/set_auto` (`std_srvs/srv/Trigger`).
-  - **Publish:** `imu/data` (`sensor_msgs/msg/Imu`), `odom` (`nav_msgs/msg/Odometry`), `wheel_rpm` (`std_msgs/msg/Float32MultiArray`, urutan `[FL, RL, FR, RR]`), `patrol/current` (`std_msgs/msg/Float32MultiArray`), `patrol/flags` (`std_msgs/msg/UInt8`), `patrol/mode` (`std_msgs/msg/UInt8`), dan TF `odom -> base_link`.
+  - **Publish:** `imu/data` (`sensor_msgs/msg/Imu`), `odom` (`nav_msgs/msg/Odometry`), `wheel_rpm` (`std_msgs/msg/Float32MultiArray`, urutan `[FL, RL, FR, RR]`), `patrol/current` (`std_msgs/msg/Float32MultiArray`), `patrol/flags` (`std_msgs/msg/UInt8`), `patrol/mode` (`std_msgs/msg/UInt8`), dan TF `odom -> base_link`. Heading kompas dari firmware (`heading_cdeg`, fusi gyro + magnetometer BNO08x) dikonversi ke konvensi yaw ROS (`pi/2 - heading`) dan dikirim lewat field `orientation` pada `imu/data` (default parameter: `wheel_radius=0.05`, `track_width=0.30`, `rpm_target=100.0`, `cmd_vel_timeout=0.5` s).
 - **`patrol_integrator_node`** (package `patrol_bridge`):
-  - **Subscribe:** `/gps/fix` (`sensor_msgs/msg/NavSatFix`), `/gps/hdop` (`std_msgs/msg/Float32`), `/imu/data` (`sensor_msgs/msg/Imu`), `/robot/heading` (`std_msgs/msg/Float64`, opsional), dan `/odometry/filtered` (`nav_msgs/msg/Odometry`, keluaran EKF eksternal).
-  - **Publish:** `/integrator/state` (`std_msgs/msg/String`, JSON status kesehatan `OK`/`DEGRADED`/`NO_DATA`, GPS, IMU, EKF, dan heading terfusi) serta `/integrator/heading_deg` (`std_msgs/msg/Float64`, derajat `[0, 360)`).
+  - **Subscribe:** `/gps/fix` (`sensor_msgs/msg/NavSatFix`), `/gps/hdop` (`std_msgs/msg/Float32`), `/imu/data` (`sensor_msgs/msg/Imu`), `/robot/heading` (`std_msgs/msg/Float64`, opsional), `/odometry/filtered` (`nav_msgs/msg/Odometry`, keluaran EKF eksternal), dan `/odom` (`nav_msgs/msg/Odometry`, odometri encoder dari `patrol_bridge_node`; hanya dilaporkan di `state`, bukan sumber heading; parameter `odom_topic="/odom"`, `odom_timeout_sec=0.5` s). Sumber `/gps/fix` dan `/gps/hdop` berasal dari driver di luar repositori ini karena firmware dan `TelemPacket` tidak membawa data GPS (timeout default lainnya: `gps_timeout_sec=2.0` s, `imu_timeout_sec=0.5` s, `ekf_timeout_sec=0.5` s, `max_hdop=5.0`).
+  - **Publish:** `/integrator/state` (`std_msgs/msg/String`, JSON berisi `timestamp`, `system_status` [`OK`/`DEGRADED`/`NO_DATA`], `gps`, `imu`, `ekf`, `robot_heading`, dan objek `odom` dengan field `valid`, `x`, `y`, `yaw_deg`, `yaw_rad`, `vx`, `wz`) serta `/integrator/heading_deg` (`std_msgs/msg/Float64`, derajat `[0, 360)`).
 
 ### Protokol UDP (`protocol.h`, `udp.h`, `net.cpp`)
 Semua paket memakai struct packed *little-endian* dengan checksum `chk` berupa XOR seluruh byte sebelumnya:
@@ -90,9 +90,9 @@ Semua paket memakai struct packed *little-endian* dengan checksum `chk` berupa X
    ```
 
    **Opsi parameter (hanya jika konfigurasi hardware berbeda dari default):**
-   - Ganti IP STM32, device joystick, ukuran roda/lintasan, atau matikan integrator saat launch:
+   - Argumen launch di `patrol.launch.py` beserta nilai default-nya: `stm_ip:=192.168.0.50`, `manual_dev:=/dev/input/js0`, `wheel_radius:=0.05`, `track_width:=0.30`, `rpm_target:=100.0`, dan `use_integrator:=true`:
      ```bash
-     ros2 launch patrol_bridge patrol.launch.py stm_ip:=<IP_STM32> manual_dev:=<DEV_JOYSTICK> wheel_radius:=<R> track_width:=<W> use_integrator:=false
+     ros2 launch patrol_bridge patrol.launch.py stm_ip:=<IP_STM32> manual_dev:=<DEV_JOYSTICK> wheel_radius:=<R> track_width:=<W> rpm_target:=<RPM> use_integrator:=false
      ```
    - Atau jalankan integrator secara terpisah: `ros2 run patrol_bridge patrol_integrator_node`.
 
@@ -144,4 +144,4 @@ patrol_ws/
 - **Tidak ada data telemetri dari STM32 (`patrol/flags`, `odom`, `imu/data` kosong):** Pastikan kabel LAN terhubung, antarmuka PC berada satu subnet dengan `NET_IP` (`192.168.0.50`), `PC_IP` di `config.h` sesuai IP PC Anda, dan port UDP `5000`/`5001` tidak diblokir firewall atau proses lain (`Gagal membuka UDP port 5001`).
 - **Kontroler manual tidak merespons:** Periksa perangkat di `/dev/input/js*` dan hak akses membacanya (`ls -l /dev/input/js*`), lalu verifikasi indeks sumbu/tombol menggunakan `jstest` dan samakan parameter `manual_x`, `manual_y`, `btn_manual`, `btn_auto`.
 - **Mode `AUTO` gagal aktif saat `patrol/set_auto` dipanggil:** Firmware hanya mengizinkan `MODE_AUTO` saat `IMU_OK` aktif (`TELEM_FLAG_IMU_OK`), robot tidak miring (`TELEM_FLAG_TILT` mati), dan tidak sedang mode tes `patrol/diag`.
-- **Status `patrol_integrator` bertahan di `NO_DATA` atau `DEGRADED`:** Periksa dengan `ros2 topic echo /integrator/state`; `OK` memerlukan `/gps/fix` valid dengan `hdop <= max_hdop` (`5.0`), `/imu/data` (atau `/robot/heading`), dan `/odometry/filtered` aktif sekaligus dalam batas timeout masing-masing.
+- **Status `patrol_integrator` bertahan di `NO_DATA` atau `DEGRADED`:** Periksa dengan `ros2 topic echo /integrator/state`; `NO_DATA` berarti belum ada satu pun input segar (termasuk `/odom`), sedangkan `OK` memerlukan `/gps/fix` valid dengan HDOP `<= max_hdop` (`5.0`), `/imu/data` (atau `/robot/heading`), dan `/odometry/filtered` aktif sekaligus dalam batas timeout masing-masing (`/odom` hanya dilaporkan di field `odom` dan tidak menjadi syarat `OK`, namun membuat status menjadi `DEGRADED` bila aktif sendirian).
