@@ -140,6 +140,7 @@ struct IntegratorConfig
   double gps_timeout_sec = 2.0;
   double imu_timeout_sec = 0.5;
   double ekf_timeout_sec = 0.5;
+  double odom_timeout_sec = 0.5;
   double max_hdop = 5.0;
   bool heading_in_degrees = true;
 
@@ -148,6 +149,7 @@ struct IntegratorConfig
     return std::isfinite(gps_timeout_sec) && gps_timeout_sec > 0.0 &&
            std::isfinite(imu_timeout_sec) && imu_timeout_sec > 0.0 &&
            std::isfinite(ekf_timeout_sec) && ekf_timeout_sec > 0.0 &&
+           std::isfinite(odom_timeout_sec) && odom_timeout_sec > 0.0 &&
            std::isfinite(max_hdop) && max_hdop > 0.0;
   }
 };
@@ -189,6 +191,14 @@ struct WorldState
   double fused_heading_rad = 0.0;
   double fused_heading_deg = 0.0;
   HeadingSource heading_source = HeadingSource::NONE;
+
+  bool odom_valid = false;
+  double odom_x = 0.0;
+  double odom_y = 0.0;
+  double odom_yaw_rad = 0.0;
+  double odom_yaw_deg = 0.0;
+  double odom_vx = 0.0;
+  double odom_wz = 0.0;
 };
 
 class PatrolIntegrator
@@ -198,7 +208,8 @@ public:
   : cfg_(cfg),
     gps_timeout_ns_(secToNs(cfg.gps_timeout_sec)),
     imu_timeout_ns_(secToNs(cfg.imu_timeout_sec)),
-    ekf_timeout_ns_(secToNs(cfg.ekf_timeout_sec))
+    ekf_timeout_ns_(secToNs(cfg.ekf_timeout_sec)),
+    odom_timeout_ns_(secToNs(cfg.odom_timeout_sec))
   {
   }
 
@@ -345,6 +356,35 @@ public:
     return true;
   }
 
+  bool onOdom(
+    double x, double y, double qx, double qy, double qz, double qw,
+    double vx, double wz, int64_t now_ns)
+  {
+    raw_odom_has_ = true;
+    raw_odom_last_ns_ = now_ns;
+
+    double yaw = 0.0;
+    if (!quatToYaw(qx, qy, qz, qw, yaw) || !allFinite({x, y, vx, wz})) {
+      raw_odom_valid_ = false;
+      raw_odom_x_ = 0.0;
+      raw_odom_y_ = 0.0;
+      raw_odom_yaw_rad_ = 0.0;
+      raw_odom_yaw_deg_ = 0.0;
+      raw_odom_vx_ = 0.0;
+      raw_odom_wz_ = 0.0;
+      return false;
+    }
+
+    raw_odom_valid_ = true;
+    raw_odom_x_ = cleanZero(x);
+    raw_odom_y_ = cleanZero(y);
+    raw_odom_yaw_rad_ = yaw;
+    raw_odom_yaw_deg_ = radToDeg360(yaw);
+    raw_odom_vx_ = cleanZero(vx);
+    raw_odom_wz_ = cleanZero(wz);
+    return true;
+  }
+
   WorldState step(int64_t now_ns)
   {
     WorldState out;
@@ -425,8 +465,21 @@ public:
       out.heading_source = HeadingSource::NONE;
     }
 
+    // Odometri encoder hanya dilaporkan di state; yaw encoder drift sehingga bukan sumber heading.
+    const bool odom_fresh = isFresh(raw_odom_has_, raw_odom_last_ns_, now_ns, odom_timeout_ns_);
+    out.odom_valid = odom_fresh && raw_odom_valid_;
+    if (out.odom_valid) {
+      out.odom_x = raw_odom_x_;
+      out.odom_y = raw_odom_y_;
+      out.odom_yaw_rad = raw_odom_yaw_rad_;
+      out.odom_yaw_deg = raw_odom_yaw_deg_;
+      out.odom_vx = raw_odom_vx_;
+      out.odom_wz = raw_odom_wz_;
+    }
+
     const bool imu_or_heading_ok = out.imu_valid || out.direct_heading_valid;
-    const bool any_fresh_input = fix_fresh || hdop_fresh || imu_fresh || heading_fresh || ekf_fresh;
+    const bool any_fresh_input =
+      fix_fresh || hdop_fresh || imu_fresh || heading_fresh || ekf_fresh || odom_fresh;
 
     if (!any_fresh_input) {
       out.system_status = SystemHealth::NO_DATA;
@@ -463,6 +516,7 @@ private:
   int64_t gps_timeout_ns_;
   int64_t imu_timeout_ns_;
   int64_t ekf_timeout_ns_;
+  int64_t odom_timeout_ns_;
 
   bool raw_gps_has_fix_ = false;
   int64_t raw_gps_last_fix_ns_ = 0;
@@ -504,6 +558,16 @@ private:
   double raw_ekf_wz_ = 0.0;
   double raw_ekf_cov_xy_ = 0.0;
   double raw_ekf_cov_yaw_ = 0.0;
+
+  bool raw_odom_has_ = false;
+  int64_t raw_odom_last_ns_ = 0;
+  bool raw_odom_valid_ = false;
+  double raw_odom_x_ = 0.0;
+  double raw_odom_y_ = 0.0;
+  double raw_odom_yaw_rad_ = 0.0;
+  double raw_odom_yaw_deg_ = 0.0;
+  double raw_odom_vx_ = 0.0;
+  double raw_odom_wz_ = 0.0;
 };
 
 }  // namespace patrol_bridge

@@ -45,7 +45,9 @@ void formatStateJson(
         "\"accel_x\":%.3f,\"accel_y\":%.3f},"
         "\"ekf\":{\"valid\":%s,\"x\":%.3f,\"y\":%.3f,\"heading_deg\":%.3f,"
         "\"vx\":%.3f,\"vy\":%.3f,\"wz\":%.3f,\"pose_cov_xy\":%.4f},"
-        "\"robot_heading\":{\"deg\":%.3f,\"rad\":%.6f,\"source\":\"%s\"}}",
+        "\"robot_heading\":{\"deg\":%.3f,\"rad\":%.6f,\"source\":\"%s\"},"
+        "\"odom\":{\"valid\":%s,\"x\":%.3f,\"y\":%.3f,\"yaw_deg\":%.3f,"
+        "\"yaw_rad\":%.6f,\"vx\":%.3f,\"wz\":%.3f}}",
         timestamp_sec,
         patrol_bridge::systemHealthName(ws.system_status),
         ws.gps_valid ? "true" : "false",
@@ -60,10 +62,13 @@ void formatStateJson(
         ws.ekf_x, ws.ekf_y, safeDeg3(ws.ekf_heading_deg),
         ws.ekf_vx, ws.ekf_vy, ws.ekf_wz, ws.ekf_cov_xy,
         safeDeg3(ws.fused_heading_deg), ws.fused_heading_rad,
-        patrol_bridge::headingSourceName(ws.heading_source));
+        patrol_bridge::headingSourceName(ws.heading_source),
+        ws.odom_valid ? "true" : "false",
+        ws.odom_x, ws.odom_y, safeDeg3(ws.odom_yaw_deg),
+        ws.odom_yaw_rad, ws.odom_vx, ws.odom_wz);
     };
 
-  char stack_buf[768];
+  char stack_buf[1024];
   const int n = render(stack_buf, sizeof(stack_buf));
   if (n <= 0) {
     out_json = "{}";
@@ -96,6 +101,8 @@ public:
       declare_parameter<std::string>("heading_topic", "/robot/heading");
     const std::string ekf_topic =
       declare_parameter<std::string>("ekf_topic", "/odometry/filtered");
+    const std::string odom_topic =
+      declare_parameter<std::string>("odom_topic", "/odom");
     const std::string state_topic =
       declare_parameter<std::string>("state_topic", "/integrator/state");
     const std::string heading_out_topic =
@@ -107,12 +114,13 @@ public:
     cfg.gps_timeout_sec = declare_parameter<double>("gps_timeout_sec", 2.0);
     cfg.imu_timeout_sec = declare_parameter<double>("imu_timeout_sec", 0.5);
     cfg.ekf_timeout_sec = declare_parameter<double>("ekf_timeout_sec", 0.5);
+    cfg.odom_timeout_sec = declare_parameter<double>("odom_timeout_sec", 0.5);
     cfg.max_hdop = declare_parameter<double>("max_hdop", 5.0);
     cfg.heading_in_degrees = declare_parameter<bool>("heading_in_degrees", true);
 
     if (gps_fix_topic.empty() || gps_hdop_topic.empty() || imu_topic.empty() ||
-      heading_topic.empty() || ekf_topic.empty() || state_topic.empty() ||
-      heading_out_topic.empty())
+      heading_topic.empty() || ekf_topic.empty() || odom_topic.empty() ||
+      state_topic.empty() || heading_out_topic.empty())
     {
       RCLCPP_FATAL(get_logger(), "Parameter nama topik tidak boleh kosong");
       throw std::invalid_argument("empty topic parameter");
@@ -123,7 +131,7 @@ public:
     }
 
     integrator_ = patrol_bridge::PatrolIntegrator(cfg);
-    state_msg_.data.reserve(768);
+    state_msg_.data.reserve(1024);
 
     state_pub_ = create_publisher<std_msgs::msg::String>(state_topic, 10);
     heading_pub_ = create_publisher<std_msgs::msg::Float64>(heading_out_topic, 10);
@@ -148,6 +156,10 @@ public:
       ekf_topic, 20,
       [this](const nav_msgs::msg::Odometry::ConstSharedPtr msg) {onEkf(msg);});
 
+    odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
+      odom_topic, 20,
+      [this](const nav_msgs::msg::Odometry::ConstSharedPtr msg) {onOdom(msg);});
+
     const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::duration<double>(1.0 / loop_hz));
     timer_ = create_wall_timer(period, [this]() {onTimer();});
@@ -155,15 +167,16 @@ public:
     RCLCPP_INFO(get_logger(), "==========================================");
     RCLCPP_INFO(get_logger(), " Patrol Integrator Node Aktif (%.1f Hz)", loop_hz);
     RCLCPP_INFO(
-      get_logger(), " Inputs   : %s, %s, %s, %s, %s",
+      get_logger(), " Inputs   : %s, %s, %s, %s, %s, %s",
       gps_fix_topic.c_str(), gps_hdop_topic.c_str(), imu_topic.c_str(),
-      heading_topic.c_str(), ekf_topic.c_str());
+      heading_topic.c_str(), ekf_topic.c_str(), odom_topic.c_str());
     RCLCPP_INFO(
       get_logger(), " Outputs  : %s, %s",
       state_topic.c_str(), heading_out_topic.c_str());
     RCLCPP_INFO(
-      get_logger(), " Timeouts : GPS=%.2fs | IMU=%.2fs | EKF=%.2fs | max_hdop=%.2f",
-      cfg.gps_timeout_sec, cfg.imu_timeout_sec, cfg.ekf_timeout_sec, cfg.max_hdop);
+      get_logger(), " Timeouts : GPS=%.2fs | IMU=%.2fs | EKF=%.2fs | ODOM=%.2fs | max_hdop=%.2f",
+      cfg.gps_timeout_sec, cfg.imu_timeout_sec, cfg.ekf_timeout_sec,
+      cfg.odom_timeout_sec, cfg.max_hdop);
     RCLCPP_INFO(get_logger(), "==========================================");
   }
 
@@ -257,6 +270,25 @@ private:
     }
   }
 
+  void onOdom(const nav_msgs::msg::Odometry::ConstSharedPtr & msg)
+  {
+    bool ok = false;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      ok = integrator_.onOdom(
+        msg->pose.pose.position.x, msg->pose.pose.position.y,
+        msg->pose.pose.orientation.x, msg->pose.pose.orientation.y,
+        msg->pose.pose.orientation.z, msg->pose.pose.orientation.w,
+        msg->twist.twist.linear.x, msg->twist.twist.angular.z,
+        get_clock()->now().nanoseconds());
+    }
+    if (!ok) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "Data Odometry ditolak (kuaternion/pose/twist tidak valid)");
+    }
+  }
+
   void onTimer()
   {
     rclcpp::Time now;
@@ -305,6 +337,7 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr heading_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr ekf_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 
