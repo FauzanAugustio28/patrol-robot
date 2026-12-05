@@ -51,18 +51,26 @@ public:
     }
     v_max_ = rpm * 2.0 * kPi * radius / 60.0;
 
-    manual_dev_ = declare_parameter<std::string>("manual_dev", "/dev/input/js0");
-    const int manual_x = declare_parameter<int>("manual_x", 0);
-    const int manual_y = declare_parameter<int>("manual_y", 1);
-    const int btn_man = declare_parameter<int>("btn_manual", 5);
-    const int btn_aut = declare_parameter<int>("btn_auto", 7);
-    if (manual_dev_.empty() || manual_x < 0 || manual_y < 0 || manual_x == manual_y ||
-      btn_man < 0 || btn_aut < 0 || btn_man == btn_aut)
+    InputConfig cfg;
+    cfg.dev = declare_parameter<std::string>("manual_dev", "auto");
+    cfg.axis_x = declare_parameter<int>("manual_x", 0);
+    cfg.axis_y = declare_parameter<int>("manual_y", 1);
+    cfg.btn_manual = declare_parameter<int>("btn_manual", 5);
+    cfg.btn_auto = declare_parameter<int>("btn_auto", 7);
+    const double deadzone = declare_parameter<double>("deadzone", 0.12);
+    cfg.invert_x = declare_parameter<bool>("invert_x", true);
+    cfg.invert_y = declare_parameter<bool>("invert_y", true);
+
+    if (cfg.dev.empty() || cfg.axis_x < 0 || cfg.axis_y < 0 || cfg.axis_x == cfg.axis_y ||
+      cfg.btn_manual < 0 || cfg.btn_auto < 0 || cfg.btn_manual == cfg.btn_auto ||
+      !std::isfinite(deadzone) || deadzone < 0.0 || deadzone >= 0.95)
     {
       RCLCPP_FATAL(get_logger(), "Konfigurasi parameter input manual tidak valid");
       throw std::invalid_argument("invalid manual input parameter");
     }
-    input_.configureManual(manual_dev_, manual_x, manual_y, btn_man, btn_aut);
+    cfg.deadzone = static_cast<float>(deadzone);
+    dev_cfg_ = cfg.dev;
+    input_.configureManual(cfg);
 
     cmd_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 10);
     auto_cli_ = create_client<std_srvs::srv::Trigger>("patrol/set_auto");
@@ -70,8 +78,9 @@ public:
     timer_ = create_wall_timer(20ms, [this]() {tick();});
 
     RCLCPP_INFO(
-      get_logger(), "Patrol Teleop aktif | dev=%s (X=%d, Y=%d) | MANUAL=btn%d, AUTO=btn%d",
-      manual_dev_.c_str(), manual_x, manual_y, btn_man, btn_aut);
+      get_logger(),
+      "Patrol Teleop aktif | dev=%s (X=%d, Y=%d, dz=%.2f) | MANUAL=btn%d, AUTO=btn%d",
+      cfg.dev.c_str(), cfg.axis_x, cfg.axis_y, deadzone, cfg.btn_manual, cfg.btn_auto);
   }
 
   ~PatrolTeleop() override {input_.shutdown();}
@@ -82,26 +91,30 @@ private:
   void logConnectionState(bool present, int err)
   {
     const bool perm_err = (err == EACCES || err == EPERM);
+    const std::string & dev = input_.activeDevice().empty() ? dev_cfg_ : input_.activeDevice();
     if (!have_state_ || present != prev_present_) {
       if (present) {
-        RCLCPP_INFO(get_logger(), "Kontroler %s terhubung", manual_dev_.c_str());
+        last_connected_label_ = dev + " (" + input_.deviceName() + ")";
+        RCLCPP_INFO(get_logger(), "Kontroler terhubung: %s", last_connected_label_.c_str());
       } else if (have_state_) {
         RCLCPP_WARN(
-          get_logger(), "Kontroler %s terputus; stop aman & menunggu sambungan ulang...",
-          manual_dev_.c_str());
+          get_logger(),
+          "Kontroler terputus: %s; stop aman (/cmd_vel=0, MANUAL) & menunggu sambungan ulang...",
+          last_connected_label_.c_str());
       } else {
         RCLCPP_WARN(
           get_logger(),
           perm_err ? "Akses ke %s ditolak (cek grup 'input' / cgroup Docker)" :
-          "Kontroler %s belum tercolok; menunggu sambungan...",
-          manual_dev_.c_str());
+          "Kontroler %s belum terhubung; menunggu sambungan...",
+          dev.c_str());
       }
-      have_state_ = true; prev_present_ = present; prev_err_ = err;
+      have_state_ = true;
+      prev_present_ = present;
+      prev_err_ = err;
     } else if (!present && err != prev_err_) {
       if (perm_err) {
         RCLCPP_WARN(
-          get_logger(), "Akses ke %s ditolak (cek grup 'input' / cgroup Docker)",
-          manual_dev_.c_str());
+          get_logger(), "Akses ke %s ditolak (cek grup 'input' / cgroup Docker)", dev.c_str());
       }
       prev_err_ = err;
     }
@@ -121,10 +134,13 @@ private:
     logConnectionState(in.manualPresent, input_.lastOpenError());
 
     const auto now = SteadyClock::now();
-    if (was_present && !in.manualPresent) {stop_until_ = now + 200ms;}
+    if (was_present && !in.manualPresent) {
+      stop_until_ = now + 200ms;  // immediate zero-velocity failsafe burst on USB/BT disconnect
+    }
     if (in.btnAuto && !prev_auto_) {callTrigger(auto_cli_);}
     if (in.btnManual && !prev_manual_) {callTrigger(manual_cli_);}
-    prev_auto_ = in.btnAuto; prev_manual_ = in.btnManual;
+    prev_auto_ = in.btnAuto;
+    prev_manual_ = in.btnManual;
 
     geometry_msgs::msg::Twist twist;
     if (in.manualActive) {
@@ -150,9 +166,14 @@ private:
   }
 
   Input input_;
-  std::string manual_dev_;
-  double track_ = 0.30, v_max_ = 0.0;
-  bool have_state_ = false, prev_present_ = false, prev_auto_ = false, prev_manual_ = false;
+  std::string dev_cfg_;
+  std::string last_connected_label_;
+  double track_ = 0.30;
+  double v_max_ = 0.0;
+  bool have_state_ = false;
+  bool prev_present_ = false;
+  bool prev_auto_ = false;
+  bool prev_manual_ = false;
   int prev_err_ = 0;
   SteadyClock::time_point stop_until_{};
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_pub_;
