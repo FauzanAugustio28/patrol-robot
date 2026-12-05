@@ -76,11 +76,11 @@ patrol_ws/
 
 ---
 
-## 4. Panduan Setup dari Awal
+## 4. Panduan Setup Awal (Satu Kali)
 
-### A. Setup di Jetson AGX Xavier (Docker Hemat eMMC)
+### A. Setup Awal di Jetson AGX Xavier (Docker Hemat eMMC)
 
-Ubuntu 20.04 (L4T 35.4.1) tidak memiliki paket `apt` resmi untuk ROS 2 Humble/Jazzy, sehingga runtime memakai image minimal `ros:humble-ros-base` (`arm64`) dengan workspace di-mount langsung dari host.
+Ubuntu 20.04 (L4T 35.4.1) tidak memiliki paket `apt` resmi untuk ROS 2 Humble/Jazzy, sehingga runtime memakai image minimal `patrol-ros2:humble` (berbasis `ros:humble-ros-base` `arm64`) dengan workspace di-mount langsung dari host.
 
 1. **Prasyarat di Jetson:**
    - Docker aktif dan user masuk grup `docker` (cukup sekali, lalu login ulang):
@@ -99,28 +99,20 @@ Ubuntu 20.04 (L4T 35.4.1) tidak memiliki paket `apt` resmi untuk ROS 2 Humble/Ja
    nmcli device status
    sudo ./scripts/setup_stm32_net.sh eth0
    ```
-   Skrip mengatur `192.168.0.28/24` dengan `ipv4.never-default yes` sehingga rute internet/NoMachine tetap utuh.
+   Skrip membuat profil NetworkManager `stm32-eth` dengan IP `192.168.0.28/24`, `ipv4.never-default yes`, dan `connection.autoconnect yes`, sehingga rute internet/NoMachine tetap utuh dan koneksi aktif otomatis setelah reboot.
 
-3. **Build image Docker minimal & kompilasi workspace:**
+3. **Build image Docker minimal (`patrol-ros2:humble`) & kompilasi awal workspace:**
    ```bash
    ./scripts/run_docker.sh build
    ./scripts/run_docker.sh colcon build --symlink-install
    ```
    > **Tips hemat eMMC (~20 GB):** `docker/Dockerfile` tidak memasang GUI/RViz dan membersihkan cache `apt`. Bila ruang menipis setelah rebuild, jalankan `docker image prune -f`.
 
-4. **Perintah jalan harian di Jetson:**
-   ```bash
-   cd ~/patrol_ws
-   # Mode operasional saat ini (tanpa GPS/EKF, paling hemat CPU/RAM):
-   ./scripts/run_docker.sh ros2 launch patrol_bridge patrol.launch.py use_integrator:=false
-
-   # Atau masuk shell interaktif di dalam kontainer:
-   ./scripts/run_docker.sh
-   ```
+Setelah ketiga langkah di atas selesai, Jetson siap dioperasikan secara **offline** setiap hari tanpa rebuild (lihat **Bagian 6B**).
 
 ---
 
-### B. Setup di Laptop (Development & Laptop-Only)
+### B. Setup Awal di Laptop (Development)
 
 Laptop (`amd64`) berfungsi sebagai mesin pengembangan utama (**VS Code** untuk ROS 2 C++17 di `src/`, **STM32CubeIDE** untuk firmware di `firmware/PatrolSTM`), sekaligus dapat langsung menguji robot tanpa Jetson lewat port LAN/USB-Ethernet.
 
@@ -130,12 +122,12 @@ Laptop (`amd64`) berfungsi sebagai mesin pengembangan utama (**VS Code** untuk R
 - **IDE:** **VS Code** dan **STM32CubeIDE** (versi Linux `x86_64` — installer resmi STM32CubeIDE otomatis memasang *udev rules* ST-Link).
 - **Hak akses perangkat Linux (cukup sekali, lalu logout/login):**
   ```bash
-  sudo usermod -aG input "$USER"              # baca /dev/input/js0 (joystick)
+  sudo usermod -aG input "$USER"              # baca /dev/input/js* (joystick)
   sudo usermod -aG dialout,plugdev "$USER"    # akses USB/serial & ST-Link
   ```
   *(Jika ST-Link belum terdeteksi di Linux, pastikan paket `stlink-tools` atau udev rules bawaan STM32CubeIDE di `/etc/udev/rules.d/49-stlinkv*.rules` aktif, lalu jalankan `sudo udevadm control --reload-rules && sudo udevadm trigger`.)*
 
-#### 2. Setup VS Code untuk ROS 2 (`src/`) & Uji Lokal
+#### 2. Setup VS Code untuk ROS 2 (`src/`)
 
 1. Clone repositori dan buka di VS Code:
    ```bash
@@ -144,21 +136,15 @@ Laptop (`amd64`) berfungsi sebagai mesin pengembangan utama (**VS Code** untuk R
    code .
    ```
 2. Saat VS Code membuka folder, klik **Install All** pada notifikasi ekstensi rekomendasi (`.vscode/extensions.json`: **C/C++**, **CMake Tools**, dan **ROS 2**).
-3. Pasang dependensi ROS 2 (cukup sekali), lalu build dengan ekspor `compile_commands.json` agar IntelliSense C++17 & header `rclcpp` terbaca bersih tanpa error merah:
+3. Pasang dependensi ROS 2 (cukup sekali), lalu build awal dengan ekspor `compile_commands.json` agar IntelliSense C++17 & header `rclcpp` terbaca bersih tanpa error merah:
    ```bash
-   source /opt/ros/$ROS_DISTRO/setup.bash      # humble atau jazzy
+   source /opt/ros/humble/setup.bash           # ganti 'humble' -> 'jazzy' di Ubuntu 24.04
    rosdep install --from-paths src --ignore-src -r -y
    colcon build --symlink-install --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
    ```
-   > **Shortcut VS Code:** Cukup tekan **`Ctrl+Shift+B`** untuk menjalankan task `colcon: build` di `.vscode/tasks.json` (otomatis men-source ROS 2 dan memperbarui `build/compile_commands.json` yang dirujuk `.vscode/settings.json`). Jika berpindah antara build native (Jazzy) dan Docker (Humble), bersihkan dulu dengan `rm -rf build install log` (atau task `colcon: clean build`).
-4. **Uji lokal di laptop saja (langsung ke STM32 tanpa Jetson):**
-   ```bash
-   nmcli device status                         # cari port Ethernet / USB-LAN (mis. enp3s0 / enx...)
-   sudo ./scripts/setup_stm32_net.sh <NAMA_INTERFACE>
-   source /opt/ros/$ROS_DISTRO/setup.bash
-   source ~/patrol_ws/install/setup.bash
-   ros2 launch patrol_bridge patrol.launch.py use_integrator:=false
-   ```
+   > **Shortcut VS Code:** Tekan **`Ctrl+Shift+B`** untuk menjalankan task `colcon: build` di `.vscode/tasks.json` (otomatis men-source ROS 2 dan memperbarui `build/compile_commands.json` yang dirujuk `.vscode/settings.json`). Jika berpindah antara build native (Jazzy) dan Docker (Humble), bersihkan dulu dengan `rm -rf build install log` (atau task `colcon: clean build`).
+
+Untuk menjalankan dan menguji langsung dari laptop ke STM32, lanjut ke **Bagian 6A**.
 
 #### 3. Setup STM32CubeIDE untuk Firmware (`firmware/PatrolSTM`)
 
@@ -174,20 +160,6 @@ Laptop (`amd64`) berfungsi sebagai mesin pengembangan utama (**VS Code** untuk R
    - Hubungkan ST-Link ke board STM32F407VGTX.
    - Klik **Project -> Build Project** (ikon palu) untuk kompilasi `Debug/Patrol.elf`.
    - Klik **Run -> Debug** (ikon serangga) atau **Run -> Run** untuk mem-flash firmware ke MCU (konfigurasi `Patrol Debug` sudah mengaktifkan *Live Expressions*).
-
-#### 4. Alur Kerja Harian (Laptop Dev -> GitHub -> Jetson Runtime)
-
-1. **Edit ROS 2 di laptop:** ubah kode C++17 / launch di VS Code (`src/`).
-2. **Build & verifikasi lokal:** tekan `Ctrl+Shift+B` (`colcon build --symlink-install --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`) dan uji lokal di laptop.
-3. **Sinkronisasi ke GitHub:** `git add`, `git commit`, lalu `git push` (artefak build ROS 2 & STM32CubeIDE otomatis diabaikan `.gitignore`).
-4. **Update di Jetson AGX Xavier:**
-   ```bash
-   cd ~/patrol_ws
-   git pull
-   ./scripts/run_docker.sh colcon build --symlink-install
-   ./scripts/run_docker.sh ros2 launch patrol_bridge patrol.launch.py use_integrator:=false
-   ```
-5. **Perubahan firmware STM32:** edit, build, dan flash langsung dari STM32CubeIDE di laptop via ST-Link; selama IP tetap `192.168.0.28` <-> `192.168.0.50` dan format paket UDP tidak berubah, Jetson langsung bisa berkomunikasi tanpa perubahan tambahan.
 
 > **Mengapa VS Code & STM32CubeIDE hanya dipasang di laptop?** STM32CubeIDE hanya tersedia resmi untuk arsitektur `amd64`/`x86_64` (tidak mendukung `arm64` Jetson), dan menjaga Jetson tetap *headless* murni menghemat RAM, daya baterai, serta sisa eMMC ~20 GB untuk runtime robot.
 
@@ -263,37 +235,194 @@ ros2 launch patrol_bridge patrol.launch.py \
 
 ---
 
-## 6. Cara Menjalankan & Pengujian Hardware Seadanya
+## 6. Panduan Operasional (Menjalankan Sistem)
 
-### Mode Peluncuran
+### A. Cara Menjalankan di Laptop (Mode Development / Uji Langsung ke STM32)
+
+Gunakan alur berikut untuk menguji robot langsung dari laptop ke STM32 (tanpa Jetson):
+
+1. **Persiapan Koneksi & Perangkat:**
+   - Hubungkan kabel Ethernet / USB-LAN dari laptop ke modul W5500 STM32, lalu aktifkan profil IP statis `192.168.0.28/24` (cukup sekali per interface; setelah tersimpan, profil `stm32-eth` otomatis aktif setiap kabel tercolok):
+     ```bash
+     cd ~/patrol_ws
+     nmcli device status                                  # cek nama interface (mis. enp3s0 / enx...)
+     sudo ./scripts/setup_stm32_net.sh <NAMA_INTERFACE>
+     ```
+   - Hubungkan kontroler (**Wired USB** atau **Wireless Bluetooth** yang sudah ter-pair & ter-`trust`, lihat **Bagian 5**).
+
+2. **Build & Source Workspace:**
+   ```bash
+   cd ~/patrol_ws
+   source /opt/ros/humble/setup.bash                      # ganti 'humble' -> 'jazzy' di Ubuntu 24.04
+   colcon build --symlink-install --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+   source install/setup.bash
+   ```
+   *(Jika kode C++ tidak berubah sejak build terakhir, cukup `source /opt/ros/humble/setup.bash && source install/setup.bash`.)*
+
+3. **Verifikasi Cepat Hardware:**
+   ```bash
+   ping -c 3 192.168.0.50
+   ls -l /dev/input/js*
+   ```
+
+4. **Menjalankan Node ROS 2:**
+   ```bash
+   # Mode kontrol manual (tanpa GPS/EKF):
+   ros2 launch patrol_bridge patrol.launch.py use_integrator:=false
+
+   # Mode penuh (dengan patrol_integrator_node):
+   ros2 launch patrol_bridge patrol.launch.py
+
+   # Contoh override argumen kontroler (sesuai argumen aktual patrol.launch.py; lihat Bagian 5C untuk remapping penuh):
+   ros2 launch patrol_bridge patrol.launch.py \
+     use_integrator:=false \
+     manual_dev:=/dev/input/js0 \
+     btn_manual:=5 btn_auto:=7 deadzone:=0.12
+   ```
+
+5. **Monitoring Telemetri (Terminal Kedua):**
+   ```bash
+   cd ~/patrol_ws
+   source /opt/ros/humble/setup.bash                      # ganti 'humble' -> 'jazzy' di Ubuntu 24.04
+   source install/setup.bash
+
+   ros2 topic list
+   ros2 topic hz /imu/data
+   ros2 topic hz /odom
+   ros2 topic echo /integrator/state                      # aktif saat use_integrator:=true
+   ```
+
+6. **Berhenti Aman:**
+   Tekan **`Ctrl+C`** pada terminal `ros2 launch` untuk menghentikan seluruh node dengan bersih.
+
+---
+
+### B. Cara Menjalankan di Jetson AGX Xavier (Mode Runtime / Operasional Harian)
+
+Bagian ini khusus untuk **operasional harian setelah reboot** bagi Jetson yang telah menyelesaikan setup awal (**Bagian 4A**). Seluruh proses berjalan **100% offline** (tanpa internet) dan **tanpa `colcon build` ulang** selama kode C++ tidak berubah.
+
+#### 1. Menjalankan Ulang Harian (Offline, Tanpa Internet & Tanpa Rebuild)
+
+1. Colokkan kabel LAN STM32 ke port `eth0` Jetson (profil `stm32-eth` otomatis aktif di `192.168.0.28/24` berkat `connection.autoconnect yes`) dan hubungkan kontroler (USB atau Bluetooth yang sudah di-`trust`), lalu nyalakan sistem.
+2. Buka shell kontainer Docker `patrol-ros2:humble`:
+   ```bash
+   cd ~/patrol_ws
+   ./scripts/run_docker.sh
+   ```
+   *Entrypoint* kontainer (`/usr/local/bin/patrol_entrypoint.sh`) otomatis me-`source` `/opt/ros/humble/setup.bash` dan `/patrol_ws/install/setup.bash` dari workspace host yang di-mount ke `/patrol_ws`, sehingga Anda tidak perlu menjalankan `colcon build` ulang selama kode tidak berubah.
+3. Di dalam shell kontainer, lakukan verifikasi singkat lalu luncurkan node ROS 2:
+   ```bash
+   # Verifikasi singkat koneksi STM32 & perangkat joystick
+   ping -c 2 192.168.0.50
+   ls -l /dev/input/js*
+
+   # Mode kontrol manual (tanpa GPS/EKF, paling hemat CPU/RAM):
+   ros2 launch patrol_bridge patrol.launch.py use_integrator:=false
+
+   # Atau mode penuh (dengan patrol_integrator_node):
+   ros2 launch patrol_bridge patrol.launch.py
+   ```
+   *(Opsional satu baris langsung dari host Jetson tanpa masuk shell interaktif: `./scripts/run_docker.sh ros2 launch patrol_bridge patrol.launch.py use_integrator:=false`.)*
+
+#### 2. Monitoring Telemetri di Terminal Kedua Jetson
+
+Karena `scripts/run_docker.sh` tidak menetapkan nama kontainer statis (`--name`), buka tab terminal kedua di **host Jetson**, cek kontainer `patrol-ros2:humble` yang sedang berjalan, lalu masuk ke sesi tersebut:
 
 ```bash
-# 1. Mode ringan saat ini (STM32 + Joystick, tanpa GPS/EKF):
-ros2 launch patrol_bridge patrol.launch.py use_integrator:=false
-
-# 2. Mode penuh (dengan patrol_integrator_node untuk memantau /imu/data & /odom):
-ros2 launch patrol_bridge patrol.launch.py
+# Di terminal kedua host Jetson:
+docker ps
+docker exec -it <CONTAINER_ID_ATAU_NAMA> bash
 ```
-*(Di Jetson via Docker, cukup awali perintah di atas dengan `./scripts/run_docker.sh`.)*
 
-### Checklist Verifikasi Cepat
+`/root/.bashrc` di dalam kontainer otomatis me-`source` ROS 2 Humble dan `/patrol_ws/install/setup.bash`, sehingga Anda dapat langsung memantau telemetri:
 
 ```bash
-# 1. Cek koneksi Ethernet ke W5500 STM32
-ping -c 3 192.168.0.50
+ros2 topic list
+ros2 topic hz /imu/data
+ros2 topic hz /odom
+ros2 topic echo /integrator/state                         # aktif saat use_integrator:=true
+```
 
-# 2. Cek joystick Linux & mapping tombol (uji cabut-pasang aman)
-ls -l /dev/input/js*
-jstest /dev/input/js0
+#### 3. Prosedur Mematikan Jetson dengan Aman
 
-# 3. Cek topik telemetri dari STM32 (buka terminal/shell kedua)
+1. Tekan **`Ctrl+C`** pada terminal `ros2 launch` untuk menghentikan seluruh node ROS 2.
+2. Ketik **`exit`** untuk keluar dari kontainer Docker (kontainer otomatis dibersihkan oleh flag `--rm` di `scripts/run_docker.sh`).
+3. Matikan sistem operasi Jetson sebelum mencabut adaptor atau baterai LiPo:
+   ```bash
+   sudo shutdown now
+   ```
+   Tunggu hingga indikator daya Jetson padam sepenuhnya sebelum memutus suplai daya.
+
+---
+
+### C. Alur Update Kode, Tuning Parameter, dan Flash STM32
+
+Referensi cepat untuk pembaruan di laboratorium maupun di lapangan:
+
+| Skenario | Lokasi | Ringkasan Langkah | Perlu Rebuild? |
+| --- | --- | --- | --- |
+| **Tuning parameter cepat** | Jetson / Laptop | Override argumen `ros2 launch` (sementara) atau edit `src/patrol_bridge/launch/patrol.launch.py` dengan `nano` (persisten) | **Tidak** (berkat `--symlink-install`) |
+| **Update kode C++ (Online)** | Laptop -> GitHub -> Jetson | `git push` di laptop -> `git pull origin main` di host Jetson -> rebuild paket di Docker | **Ya** (`--packages-select`) |
+| **Update kode C++ (Offline USB-C)** | Laptop -> Jetson (`192.168.55.1`) | `rsync` folder `src/` via kabel USB-C -> rebuild paket di Docker Jetson | **Ya** (`--packages-select`) |
+| **Update & Flash Firmware STM32** | Laptop (+ ST-Link) / Jetson | Build & flash lewat STM32CubeIDE di laptop, atau kirim `.bin` via `scp` + `st-flash` di Jetson | Firmware di STM32 saja |
+
+1. **Tuning parameter cepat di Jetson (tanpa rebuild):**
+   ```bash
+   # Sementara (override langsung saat launch):
+   ros2 launch patrol_bridge patrol.launch.py use_integrator:=false rpm_target:=80.0 deadzone:=0.15
+
+   # Persisten (edit file launch dari host Jetson; langsung berlaku pada peluncuran berikutnya):
+   nano ~/patrol_ws/src/patrol_bridge/launch/patrol.launch.py
+   ```
+
+2. **Update kode C++ (Online via GitHub):**
+   - Di laptop: ubah kode di VS Code, verifikasi build (`Ctrl+Shift+B`), lalu `git add`, `git commit`, dan `git push origin main` (artefak build ROS 2 & STM32CubeIDE otomatis diabaikan `.gitignore`).
+   - Di host Jetson:
+     ```bash
+     cd ~/patrol_ws
+     git pull origin main
+     ./scripts/run_docker.sh colcon build --symlink-install --packages-select <nama_paket>
+     ```
+     *(Ganti `<nama_paket>` dengan `patrol_bridge` atau `patrol_teleop`; hilangkan `--packages-select ...` bila keduanya berubah.)*
+
+3. **Update kode C++ (Offline di lapangan via USB-C `192.168.55.1`):**
+   ```bash
+   # 1. Dari laptop (terhubung ke port USB-C Jetson; sesuaikan user 'patrol' bila berbeda):
+   rsync -avz ~/patrol_ws/src/ patrol@192.168.55.1:~/patrol_ws/src/
+
+   # 2. Di host Jetson (lokal atau via ssh patrol@192.168.55.1):
+   cd ~/patrol_ws
+   ./scripts/run_docker.sh colcon build --symlink-install --packages-select <nama_paket>
+   ```
+
+4. **Update & Flash Firmware STM32 (`firmware/PatrolSTM`):**
+   - **Cara utama (Laptop + ST-Link):** Edit, build, dan flash langsung melalui **STM32CubeIDE** di laptop (lihat **Bagian 4B.3**). Selama IP tetap `192.168.0.28` <-> `192.168.0.50` dan format paket UDP tidak berubah, Jetson langsung dapat berkomunikasi tanpa perubahan tambahan.
+   - **Opsi *headless* di lapangan (via Jetson + ST-Link):** Hasilkan file `.bin` di laptop (aktifkan *Convert to binary file* pada *MCU Post build outputs* STM32CubeIDE atau konversi dari `Debug/Patrol.elf` dengan `arm-none-eabi-objcopy -O binary ~/patrol_ws/firmware/PatrolSTM/Debug/Patrol.elf Patrol.bin`), lalu kirim dan flash dari host Jetson:
+     ```bash
+     # Dari laptop (mis. via USB-C 192.168.55.1):
+     scp Patrol.bin patrol@192.168.55.1:~/
+
+     # Di host Jetson (membutuhkan paket sekali pasang: sudo apt install stlink-tools):
+     st-flash write ~/Patrol.bin 0x08000000
+     ```
+
+---
+
+## 7. Uji Diagnostik & Troubleshooting
+
+### Pemeriksaan Telemetri Detail & Uji Service
+
+Jalankan di terminal kedua (Laptop atau `docker exec` di Jetson) saat node aktif untuk memeriksa isi paket telemetri dan perpindahan mode:
+
+```bash
+# Cek status firmware, mode, RPM roda, serta sampel odometri & IMU
 ros2 topic echo /patrol/flags
 ros2 topic echo /patrol/mode
 ros2 topic echo /wheel_rpm
 ros2 topic echo /odom --once
 ros2 topic echo /imu/data --once
 
-# 4. Uji pindah mode lewat ROS 2 service
+# Uji pindah mode lewat ROS 2 service
 ros2 service call /patrol/set_manual std_srvs/srv/Trigger {}
 ros2 service call /patrol/set_auto   std_srvs/srv/Trigger {}
 ```
