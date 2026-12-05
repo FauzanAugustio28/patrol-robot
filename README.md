@@ -13,7 +13,7 @@ Workspace ROS 2 (C++17) dan firmware STM32F407VGTX (`PatrolSTM`) untuk robot pat
 | Compute Runtime | NVIDIA Jetson AGX Xavier (L4T 35.4.1 / Ubuntu 20.04 `arm64`, Docker `ros:humble-ros-base`) |
 | Compute Dev (Laptop) | Linux Ubuntu 22.04 (ROS 2 Humble) atau 24.04 (ROS 2 Jazzy) native / Docker |
 | Kontroler Low-Level | STM32F407VGTX + Ethernet W5500 (SPI1), BTS7960 + 4x Encoder, IMU BNO08x (I2C2), ACS758 (ADC1) |
-| Kontrol Manual | Joystick Linux (`/dev/input/js0`, mendukung *hotplug* otomatis) |
+| Kontrol Manual | Joystick Linux Wired USB & Wireless Bluetooth (`/dev/input/js*`, default `auto`, *hotplug* & *auto-reconnect*) |
 | Daya (Robot) | Baterai LiPo 6S via buck converter 19V |
 | IP Host (Jetson / Laptop) | `192.168.0.28/24` (`PC_IP` di `config.h`, `ipv4.never-default yes`) |
 | IP STM32 (W5500) | `192.168.0.50/24` (`NET_IP` di `config.h`, parameter `stm_ip`) |
@@ -34,7 +34,7 @@ Workspace ROS 2 (C++17) dan firmware STM32F407VGTX (`PatrolSTM`) untuk robot pat
 | Pub (`integrator`) | `/integrator/state`, `/integrator/heading_deg` | `std_msgs/msg/String` (JSON), `Float64` | Status kesehatan (`NO_DATA`/`DEGRADED`/`OK`) & heading fusi `[0, 360)` |
 | Sub opsional (`integrator`) | `/gps/fix`, `/gps/hdop`, `/odometry/filtered`, `/robot/heading` | `NavSatFix`, `Float32`, `Odometry`, `Float64` | Aman bila belum tersedia (tanpa error/spam log) |
 
-**Argumen `patrol.launch.py`:** `stm_ip:=192.168.0.50`, `manual_dev:=/dev/input/js0`, `wheel_radius:=0.05`, `track_width:=0.30`, `rpm_target:=100.0`, `use_integrator:=true`.
+**Argumen `patrol.launch.py`:** `stm_ip:=192.168.0.50`, `manual_dev:=auto` (atau `/dev/input/js0`), `manual_x:=0`, `manual_y:=1`, `btn_manual:=5`, `btn_auto:=7`, `deadzone:=0.12`, `invert_x:=true`, `invert_y:=true`, `wheel_radius:=0.05`, `track_width:=0.30`, `rpm_target:=100.0`, `use_integrator:=true`.
 
 ---
 
@@ -42,7 +42,7 @@ Workspace ROS 2 (C++17) dan firmware STM32F407VGTX (`PatrolSTM`) untuk robot pat
 
 ```mermaid
 flowchart LR
-    JS["/dev/input/js0<br/>(Joystick Hotplug)"] --> TELEOP["patrol_teleop_node"]
+    JS["/dev/input/js*<br/>(USB / Bluetooth Hotplug)"] --> TELEOP["patrol_teleop_node"]
     TELEOP -->|"/cmd_vel<br/>srv: set_manual / set_auto"| BRIDGE["patrol_bridge_node<br/>(50 Hz loop)"]
     BRIDGE -->|"UDP 5000<br/>CmdPacket (10 B)"| STM["STM32F407 + W5500<br/>192.168.0.50"]
     STM -->|"UDP 5001<br/>TelemPacket (54 B)"| BRIDGE
@@ -193,7 +193,77 @@ Laptop (`amd64`) berfungsi sebagai mesin pengembangan utama (**VS Code** untuk R
 
 ---
 
-## 5. Cara Menjalankan & Pengujian Hardware Seadanya
+## 5. Konfigurasi Kontroler (Wired USB & Wireless Bluetooth)
+
+Baik kontroler **Wired (USB)** maupun **Wireless (Bluetooth via BlueZ di OS host)** diekspos oleh kernel Linux sebagai perangkat `/dev/input/js*`. `patrol_teleop_node` tidak memerlukan pustaka Bluetooth tambahan dan secara default memakai `manual_dev:=auto` (memindai `/dev/input/js0..js15` secara berurutan, sekaligus mendukung path eksplisit seperti `manual_dev:=/dev/input/js0`).
+
+### A. Mode Wired (USB)
+
+1. Colokkan kabel USB kontroler ke laptop atau Jetson (boleh sebelum maupun sesudah node ROS 2 dijalankan).
+2. Verifikasi perangkat terdeteksi dan baca respon stik/tombol:
+   ```bash
+   ls -l /dev/input/js*
+   jstest /dev/input/js0
+   ```
+   *(Di kontainer Docker Jetson, `scripts/run_docker.sh` sudah me-mount `/dev/input:/dev/input` dengan `--device-cgroup-rule='c 13:* rmw'`, sehingga perangkat langsung muncul tanpa restart kontainer.)*
+
+### B. Mode Wireless (Bluetooth)
+
+> **Catatan Hardware & Host:** Proses pairing Bluetooth selalu dilakukan di **OS host** (Ubuntu Laptop atau Jetson), **bukan** di dalam kontainer Docker. Khusus **Jetson AGX Xavier** (tanpa Bluetooth onboard pada carrier board standar), pasang modul M.2 Wi-Fi/BT atau USB Bluetooth dongle terlebih dahulu.
+
+1. Aktifkan mode *pairing* pada gamepad (mis. tahan tombol **Share + PS** pada DualShock 4, atau tombol *Pair* pada gamepad Bluetooth Anda).
+2. Lakukan pairing melalui `bluetoothctl` di terminal **OS host**:
+   ```bash
+   bluetoothctl
+   power on
+   agent on
+   default-agent
+   scan on
+   # Tunggu hingga alamat MAC kontroler muncul, lalu ganti <MAC> di bawah:
+   pair <MAC>
+   trust <MAC>
+   connect <MAC>
+   scan off
+   quit
+   ```
+   > **Penting:** Langkah `trust <MAC>` wajib dijalankan agar kontroler otomatis tersambung kembali setiap kali dinyalakan ulang atau bangun dari *sleep* tanpa perlu pairing ulang.
+3. Pastikan kernel membuat node joystick di `/dev/input/js*` (bisa muncul di `js0` atau `js1`):
+   ```bash
+   ls -l /dev/input/js*
+   jstest /dev/input/js0   # atau /dev/input/js1 jika js0 sudah terpakai
+   ```
+
+### C. Verifikasi Mapping & Penyesuaian Parameter
+
+Sebagian gamepad memiliki nomor *axis* atau tombol (`R1`/`R2`) berbeda antara mode USB dan mode Bluetooth. Cek indeks aktualnya dengan `jstest /dev/input/js*` (gerakkan stik kiri maju/mundur & kiri/kanan, lalu tekan tombol untuk `MANUAL` dan `AUTO`), kemudian timpa langsung lewat argumen `ros2 launch` tanpa mengedit kode:
+
+```bash
+# Default (kompatibel penuh dengan mapping awal):
+# manual_dev:=auto  manual_x:=0  manual_y:=1  btn_manual:=5  btn_auto:=7
+# deadzone:=0.12    invert_x:=true  invert_y:=true
+
+# Contoh jika mode Bluetooth memetakan R1=4, R2=5 dan perangkat muncul di js1:
+ros2 launch patrol_bridge patrol.launch.py \
+  use_integrator:=false \
+  manual_dev:=auto \
+  btn_manual:=4 btn_auto:=5
+
+# Contoh mengunci path eksplisit dan mengubah arah axis / deadzone:
+ros2 launch patrol_bridge patrol.launch.py \
+  use_integrator:=false \
+  manual_dev:=/dev/input/js0 \
+  manual_x:=0 manual_y:=1 deadzone:=0.15 invert_x:=true invert_y:=true
+```
+
+### D. Perilaku Failsafe & Hotplug
+
+- **Auto-Stop Seketika (*Anti-Runaway*):** Saat kabel USB dicabut atau koneksi Bluetooth terputus (baterai habis, keluar jangkauan, atau *auto-sleep*), `patrol_teleop_node` langsung mendeteksi `POLLHUP`/`ENODEV`, menerbitkan burst perintah nol (`linear.x = 0`, `angular.z = 0` ke `/cmd_vel`), serta memicu `/patrol/set_manual` agar robot berhenti aman.
+- **Auto-Reconnect Tanpa Restart:** Saat terputus, node memindai ulang setiap 1 detik tanpa *busy-wait* dan tanpa *spam* log (cukup 1 log saat `terhubung` lengkap dengan nama perangkat dari `JSIOCGNAME`, dan 1 log saat `terputus`).
+- **Transisi Mulus USB <-> Bluetooth:** Dengan `manual_dev:=auto`, mencabut kabel USB lalu menyambungkan Bluetooth (meski berpindah antara `/dev/input/js0` dan `/dev/input/js1`) langsung tersambung ulang otomatis tanpa restart node maupun kontainer Docker.
+
+---
+
+## 6. Cara Menjalankan & Pengujian Hardware Seadanya
 
 ### Mode Peluncuran
 
