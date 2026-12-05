@@ -1,3 +1,6 @@
+// Copyright 2026 Patrol Robot Workspace
+// STM32F407 + W5500 UDP <-> ROS 2 bridge (cmd_vel, pure encoder odom, IMU, and static IMU TF).
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -18,8 +21,10 @@
 #include "std_msgs/msg/u_int8.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #if __has_include("tf2_ros/transform_broadcaster.hpp")
+#include "tf2_ros/static_transform_broadcaster.hpp"
 #include "tf2_ros/transform_broadcaster.hpp"
 #else
+#include "tf2_ros/static_transform_broadcaster.h"
 #include "tf2_ros/transform_broadcaster.h"
 #endif
 
@@ -33,18 +38,32 @@ namespace
 
 namespace proto = patrol_bridge::proto;
 
-constexpr double kPi = 3.14159265358979323846;
-constexpr double kDeg2Rad = kPi / 180.0;
+constexpr double kPi = 3.14159265358979323846, kDeg2Rad = kPi / 180.0;
 constexpr auto kLoopPeriod = 20ms;  // 50 Hz: feeds STM32 500ms failsafe & drains 20 Hz telemetry
 constexpr auto kPulseHold = 300ms;  // firmware edge-detects R1/R2 and diag frames
 
+constexpr size_t kUdpRxBufBytes = 128;
+constexpr int kMaxTelemDrain = 32, kCmdLogMs = 500, kTelemLogMs = 1000, kWarnMs = 2000;
+constexpr int32_t kMaxTickGapMs = 5000;
+constexpr double kCmdScale = 1000.0, kCdegToDeg = 0.01, kDps10ToDps = 0.1;
+constexpr double kCmps2ToMps2 = 0.01, kMsToSec = 0.001;
+constexpr double kMinSpeedGuardMps = 5.0, kSpeedGuardMult = 5.0;
+
+// Unmeasured sensor axes receive high variance so downstream EKFs ignore them.
+constexpr double kUnmeasuredVar = 1e6;
+constexpr double kImuRpVar = 0.01, kImuYawVar = 0.02, kImuGzVar = 0.0025, kImuAccVar = 0.1;
+constexpr double kOdomPosVar = 0.05, kOdomYawVar = 0.1, kOdomVxVar = 0.02, kOdomVyVar = 0.02;
+constexpr double kOdomWzVar = 0.25;  // 4WD skid-steer turn slip > IMU gyro variance
+
 bool isPositive(double v) noexcept {return std::isfinite(v) && v > 0.0;}
 
-double wrapPi(double a) noexcept
+double wrapPi(double rad) noexcept
 {
-  if (!std::isfinite(a)) {return 0.0;}
-  a = std::remainder(a, 2.0 * kPi);
-  return (a <= -kPi) ? (a + 2.0 * kPi) : a;
+  if (!std::isfinite(rad)) {return 0.0;}
+  double a = std::remainder(rad, 2.0 * kPi);
+  if (a <= -kPi) {a += 2.0 * kPi;}
+  if (a > kPi) {a -= 2.0 * kPi;}
+  return (a == 0.0) ? 0.0 : a;
 }
 
 geometry_msgs::msg::Quaternion rpyToQuat(double r, double p, double y) noexcept
@@ -60,6 +79,17 @@ geometry_msgs::msg::Quaternion rpyToQuat(double r, double p, double y) noexcept
   return q;
 }
 
+void setDiagCov3(std::array<double, 9> & cov, double c0, double c1, double c2) noexcept
+{
+  cov[0] = c0; cov[4] = c1; cov[8] = c2;
+}
+
+void setDiagCov6(std::array<double, 36> & cov, double c0, double c1, double c5) noexcept
+{
+  cov[0] = c0; cov[7] = c1; cov[35] = c5;
+  cov[14] = cov[21] = cov[28] = kUnmeasuredVar;
+}
+
 }  // namespace
 
 class PatrolBridge : public rclcpp::Node
@@ -68,38 +98,44 @@ public:
   PatrolBridge()
   : Node("patrol_bridge")
   {
-    stm_ip_ = declare_parameter<std::string>("stm_ip", proto::kDefaultStmIp);
-    cmd_port_ = declare_parameter<int>("cmd_port", proto::kDefaultCmdPort);
-    const int telem_port = declare_parameter<int>("telem_port", proto::kDefaultTelemPort);
-    wheel_radius_ = declare_parameter<double>("wheel_radius", 0.05);
-    track_width_ = declare_parameter<double>("track_width", 0.30);
-    counts_per_rev_ = declare_parameter<double>("counts_per_rev", 537.6);
-    rpm_target_ = declare_parameter<double>("rpm_target", 100.0);
-    cmd_timeout_ = declare_parameter<double>("cmd_vel_timeout", 0.5);
-    use_imu_yaw_ = declare_parameter<bool>("use_imu_yaw", true);
+    const auto require = [this](bool ok, const char * msg) {
+        if (!ok) {RCLCPP_FATAL(get_logger(), "%s", msg); throw std::invalid_argument(msg);}
+      };
+    const auto param = [this](const char * name, auto & dst) {
+        using T = std::decay_t<decltype(dst)>;
+        dst = declare_parameter<T>(name, dst);
+      };
 
-    if (!isPositive(wheel_radius_) || !isPositive(track_width_) || !isPositive(counts_per_rev_) ||
-      !isPositive(rpm_target_) || !isPositive(cmd_timeout_))
-    {
-      RCLCPP_FATAL(get_logger(), "Parameter kinematika/timeout harus > 0");
-      throw std::invalid_argument("invalid kinematics parameter");
-    }
-    if (cmd_port_ < 1 || cmd_port_ > 65535 || telem_port < 1 || telem_port > 65535) {
-      RCLCPP_FATAL(get_logger(), "Port UDP harus 1..65535");
-      throw std::invalid_argument("invalid UDP port");
-    }
-    if (!patrol_bridge::UdpSocket::resolveIpv4(
-        stm_ip_.c_str(), static_cast<uint16_t>(cmd_port_), stm_addr_))
-    {
-      RCLCPP_FATAL(get_logger(), "IP STM32 tidak valid: %s", stm_ip_.c_str());
-      throw std::invalid_argument("invalid stm_ip");
-    }
+    stm_ip_ = declare_parameter<std::string>("stm_ip", proto::kDefaultStmIp);
+    int telem_port = proto::kDefaultTelemPort;
+    param("cmd_port", cmd_port_);
+    param("telem_port", telem_port);
+    param("wheel_radius", wheel_radius_m_);
+    param("track_width", track_width_m_);
+    param("counts_per_rev", counts_per_rev_);
+    param("rpm_target", rpm_target_);
+    param("cmd_vel_timeout", cmd_timeout_sec_);
+    param("use_imu_yaw", use_imu_yaw_);
+    param("publish_tf", publish_tf_);
+    param("imu_yaw_offset_deg", imu_yaw_offset_deg_);
+
+    require(
+      isPositive(wheel_radius_m_) && isPositive(track_width_m_) && isPositive(counts_per_rev_) &&
+      isPositive(rpm_target_) && isPositive(cmd_timeout_sec_) && std::isfinite(imu_yaw_offset_deg_),
+      "Parameter kinematika/timeout/offset IMU tidak valid");
+    require(
+      cmd_port_ >= 1 && cmd_port_ <= 65535 && telem_port >= 1 && telem_port <= 65535,
+      "Port UDP harus 1..65535");
+    require(
+      patrol_bridge::UdpSocket::resolveIpv4(
+        stm_ip_.c_str(), static_cast<uint16_t>(cmd_port_), stm_addr_),
+      "IP STM32 tidak valid");
     if (!sock_.open(static_cast<uint16_t>(telem_port))) {
       RCLCPP_FATAL(get_logger(), "Gagal membuka UDP port %d (port sedang dipakai?)", telem_port);
       throw std::runtime_error("udp open failed");
     }
 
-    v_max_ = rpm_target_ * 2.0 * kPi * wheel_radius_ / 60.0;
+    v_max_mps_ = rpm_target_ * 2.0 * kPi * wheel_radius_m_ / 60.0;
 
     imu_pub_ = create_publisher<sensor_msgs::msg::Imu>("imu/data", 20);
     odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("odom", 20);
@@ -107,16 +143,23 @@ public:
     cur_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>("patrol/current", 20);
     flags_pub_ = create_publisher<std_msgs::msg::UInt8>("patrol/flags", 20);
     mode_pub_ = create_publisher<std_msgs::msg::UInt8>("patrol/mode", 20);
-    tf_ = std::make_unique<tf2_ros::TransformBroadcaster>(this);
+    static_tf_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(this);
+    geometry_msgs::msg::TransformStamped imu_tf;
+    imu_tf.header.stamp = this->now();
+    imu_tf.header.frame_id = "base_link";
+    imu_tf.child_frame_id = "imu_link";
+    imu_tf.transform.rotation.w = 1.0;
+    static_tf_->sendTransform(imu_tf);
+    if (publish_tf_) {tf_ = std::make_unique<tf2_ros::TransformBroadcaster>(this);}
 
     cmd_sub_ = create_subscription<geometry_msgs::msg::Twist>(
       "cmd_vel", 10, [this](geometry_msgs::msg::Twist::ConstSharedPtr m) {
         if (!std::isfinite(m->linear.x) || !std::isfinite(m->angular.z)) {return;}
-        lin_ = m->linear.x; ang_ = m->angular.z;
+        lin_mps_ = m->linear.x; ang_rad_s_ = m->angular.z;
         last_cmd_ = SteadyClock::now(); have_cmd_ = true;
         RCLCPP_INFO_THROTTLE(
-          get_logger(), *get_clock(), 500, "[SUB /cmd_vel] lin=%.2f m/s, ang=%.2f rad/s",
-          lin_, ang_);
+          get_logger(), *get_clock(), kCmdLogMs,
+          "[SUB /cmd_vel] lin=%.2f m/s, ang=%.2f rad/s", lin_mps_, ang_rad_s_);
       });
 
     diag_sub_ = create_subscription<std_msgs::msg::UInt8>(
@@ -140,7 +183,6 @@ public:
     manual_srv_ = makeModeSrv("patrol/set_manual", manual_until_, "BTN_MANUAL dikirim");
 
     loop_timer_ = create_wall_timer(kLoopPeriod, [this]() {sendCmd(); pollTelem();});
-
     RCLCPP_INFO(
       get_logger(), "Patrol Bridge aktif -> STM32 %s:%d | telem UDP %d (50 Hz)",
       stm_ip_.c_str(), cmd_port_, telem_port);
@@ -171,21 +213,22 @@ private:
   {
     const auto now = SteadyClock::now();
     const bool fresh =
-      have_cmd_ && std::chrono::duration<double>(now - last_cmd_).count() < cmd_timeout_;
-    const double vn = std::clamp((fresh ? lin_ : 0.0) / v_max_, -1.0, 1.0);
-    const double wn = std::clamp((fresh ? ang_ : 0.0) * track_width_ / (2.0 * v_max_), -1.0, 1.0);
+      have_cmd_ && std::chrono::duration<double>(now - last_cmd_).count() < cmd_timeout_sec_;
+    const double vn = std::clamp((fresh ? lin_mps_ : 0.0) / v_max_mps_, -1.0, 1.0);
+    const double wn =
+      std::clamp((fresh ? ang_rad_s_ : 0.0) * track_width_m_ / (2.0 * v_max_mps_), -1.0, 1.0);
     const uint8_t diag = (have_diag_ && (now - last_diag_) < kPulseHold) ? diag_ : 0U;
     const uint8_t btn = (now < manual_until_ ? proto::kBtnManual : 0U) |
       (now < auto_until_ ? proto::kBtnAuto : 0U);
     sendPacket(
-      static_cast<int16_t>(std::lround(vn * 1000.0)),
-      static_cast<int16_t>(std::lround(wn * 1000.0)), diag, btn);
+      static_cast<int16_t>(std::lround(vn * kCmdScale)),
+      static_cast<int16_t>(std::lround(wn * kCmdScale)), diag, btn);
   }
 
   void pollTelem()
   {
-    std::array<uint8_t, 128> buf{};
-    for (int iter = 0; iter < 32; ++iter) {
+    std::array<uint8_t, kUdpRxBufBytes> buf{};
+    for (int iter = 0; iter < kMaxTelemDrain; ++iter) {
       const int n = sock_.recv(buf.data(), buf.size());
       if (n <= 0) {break;}
       if (n != static_cast<int>(sizeof(proto::TelemPacket))) {continue;}
@@ -201,11 +244,11 @@ private:
   {
     const bool imu_ok = (t.flags & proto::kFlagImuOk) != 0;
     RCLCPP_INFO_THROTTLE(
-      get_logger(), *get_clock(), 1000,
+      get_logger(), *get_clock(), kTelemLogMs,
       "[TELEM] Mode=%s | RPM=[%.1f, %.1f, %.1f, %.1f] | IMU=%s",
       (t.mode == proto::kModeAuto ? "AUTO" : "MANUAL"),
-      t.rpm10[0] * 0.1, t.rpm10[1] * 0.1, t.rpm10[2] * 0.1, t.rpm10[3] * 0.1,
-      (imu_ok ? "OK" : "TIDAK OK"));
+      t.rpm10[0] * kDps10ToDps, t.rpm10[1] * kDps10ToDps,
+      t.rpm10[2] * kDps10ToDps, t.rpm10[3] * kDps10ToDps, (imu_ok ? "OK" : "TIDAK OK"));
 
     const auto stamp = this->now();
     const double yaw_ros = imu_ok ? publishImu(t, stamp) : 0.0;
@@ -215,21 +258,20 @@ private:
 
   double publishImu(const proto::TelemPacket & t, const rclcpp::Time & stamp)
   {
-    // Firmware compass heading is CW from North; ROS REP-103 yaw is CCW from East.
-    const double yaw_ros = wrapPi(kPi * 0.5 - t.heading_cdeg * 0.01 * kDeg2Rad);
+    // Firmware compass heading is CW from North; ROS REP-103 ENU yaw is CCW from East.
+    const double yaw_ros =
+      wrapPi(kPi * 0.5 - (t.heading_cdeg * kCdegToDeg + imu_yaw_offset_deg_) * kDeg2Rad);
     sensor_msgs::msg::Imu msg;
     msg.header.stamp = stamp;
     msg.header.frame_id = "imu_link";
-    msg.orientation = rpyToQuat(t.roll_cdeg * 0.01 * kDeg2Rad, t.pitch_cdeg * 0.01 * kDeg2Rad,
-        yaw_ros);
-    msg.angular_velocity.z = t.gz_dps10 * 0.1 * kDeg2Rad;
-    msg.linear_acceleration.x = t.ax_cmps2 * 0.01;
-    msg.linear_acceleration.y = t.ay_cmps2 * 0.01;
-    for (int i : {0, 4, 8}) {
-      msg.orientation_covariance[i] = 0.01;
-      msg.angular_velocity_covariance[i] = 0.01;
-      msg.linear_acceleration_covariance[i] = 0.1;
-    }
+    msg.orientation = rpyToQuat(
+      t.roll_cdeg * kCdegToDeg * kDeg2Rad, t.pitch_cdeg * kCdegToDeg * kDeg2Rad, yaw_ros);
+    msg.angular_velocity.z = t.gz_dps10 * kDps10ToDps * kDeg2Rad;
+    msg.linear_acceleration.x = t.ax_cmps2 * kCmps2ToMps2;
+    msg.linear_acceleration.y = t.ay_cmps2 * kCmps2ToMps2;
+    setDiagCov3(msg.orientation_covariance, kImuRpVar, kImuRpVar, kImuYawVar);
+    setDiagCov3(msg.angular_velocity_covariance, kUnmeasuredVar, kUnmeasuredVar, kImuGzVar);
+    setDiagCov3(msg.linear_acceleration_covariance, kImuAccVar, kImuAccVar, kUnmeasuredVar);
     imu_pub_->publish(msg);
     return yaw_ros;
   }
@@ -243,45 +285,58 @@ private:
       };
     if (!have_prev_) {syncBaseline(); have_prev_ = true; return;}
 
-    // Use STM32 hardware tick_ms so odometry dt is immune to host jitter/bursts.
-    const uint32_t dt_ms = static_cast<uint32_t>(t.tick_ms - prev_tick_ms_);
-    if (dt_ms > 5000U) {syncBaseline(); return;}  // reboot or >5s gap: resync without jumping pose
-    if (dt_ms == 0U) {return;}
+    // Hardware tick_ms keeps odometry dt immune to host scheduling jitter.
+    const int32_t dt_ms = static_cast<int32_t>(
+      static_cast<uint32_t>(t.tick_ms) - static_cast<uint32_t>(prev_tick_ms_));
+    if (dt_ms <= 0 && dt_ms > -kMaxTickGapMs) {return;}  // ignore duplicate / slight out-of-order
+    if (dt_ms <= -kMaxTickGapMs || dt_ms > kMaxTickGapMs) {syncBaseline(); return;}  // reboot/gap
 
-    const double dt = static_cast<double>(dt_ms) * 0.001;
-    const double m_per_tick = 2.0 * kPi * wheel_radius_ / counts_per_rev_;
-    std::array<int32_t, 4> d{};
-    for (size_t i = 0; i < 4; ++i) {
-      d[i] = static_cast<int32_t>(
-        static_cast<uint32_t>(t.enc[i]) - static_cast<uint32_t>(prev_enc_[i]));
-    }
+    const double dt_sec = static_cast<double>(dt_ms) * kMsToSec;
+    const double m_per_tick = 2.0 * kPi * wheel_radius_m_ / counts_per_rev_;
+    const auto deltaTick = [&](size_t i) {
+        return static_cast<int32_t>(
+          static_cast<uint32_t>(t.enc[i]) - static_cast<uint32_t>(prev_enc_[i]));
+      };
+    const double dl_m = 0.5 * (deltaTick(0) + deltaTick(1)) * m_per_tick;
+    const double dr_m = 0.5 * (deltaTick(2) + deltaTick(3)) * m_per_tick;
     syncBaseline();
+    const double max_speed_mps = std::max(kMinSpeedGuardMps, kSpeedGuardMult * v_max_mps_);
+    if (std::abs(dl_m / dt_sec) > max_speed_mps || std::abs(dr_m / dt_sec) > max_speed_mps) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), kWarnMs,
+        "Lonjakan encoder tidak wajar (dl=%.2f m, dr=%.2f m, dt=%.3f s); diabaikan",
+        dl_m, dr_m, dt_sec);
+      return;
+    }
 
-    const double dl = 0.5 * (d[0] + d[1]) * m_per_tick;
-    const double dr = 0.5 * (d[2] + d[3]) * m_per_tick;
-    const double ds = 0.5 * (dl + dr);
-    const double dyaw = (dr - dl) / track_width_;
-    yaw_ = (use_imu_yaw_ && imu_ok) ? yaw_ros : wrapPi(yaw_ + dyaw);
-    const double wz = (use_imu_yaw_ && imu_ok) ? (t.gz_dps10 * 0.1 * kDeg2Rad) : (dyaw / dt);
-    x_ += ds * std::cos(yaw_);
-    y_ += ds * std::sin(yaw_);
+    const double ds_m = 0.5 * (dl_m + dr_m);
+    const double dyaw = (dr_m - dl_m) / track_width_m_;
+    const double yaw_next = (use_imu_yaw_ && imu_ok) ? yaw_ros : wrapPi(yaw_rad_ + dyaw);
+    const double yaw_mid = wrapPi(yaw_rad_ + 0.5 * wrapPi(yaw_next - yaw_rad_));
+    yaw_rad_ = yaw_next;
+    x_m_ += ds_m * std::cos(yaw_mid);
+    y_m_ += ds_m * std::sin(yaw_mid);
 
     nav_msgs::msg::Odometry odom;
     odom.header.stamp = stamp;
     odom.header.frame_id = "odom";
     odom.child_frame_id = "base_link";
-    odom.pose.pose.position.x = x_;
-    odom.pose.pose.position.y = y_;
-    odom.pose.pose.orientation = rpyToQuat(0.0, 0.0, yaw_);
-    odom.twist.twist.linear.x = ds / dt;
-    odom.twist.twist.angular.z = wz;
+    odom.pose.pose.position.x = x_m_;
+    odom.pose.pose.position.y = y_m_;
+    odom.pose.pose.orientation = rpyToQuat(0.0, 0.0, yaw_rad_);
+    setDiagCov6(odom.pose.covariance, kOdomPosVar, kOdomPosVar, kOdomYawVar);
+    odom.twist.twist.linear.x = ds_m / dt_sec;
+    odom.twist.twist.angular.z =
+      (use_imu_yaw_ && imu_ok) ? (t.gz_dps10 * kDps10ToDps * kDeg2Rad) : (dyaw / dt_sec);
+    setDiagCov6(odom.twist.covariance, kOdomVxVar, kOdomVyVar, kOdomWzVar);
     odom_pub_->publish(odom);
 
+    if (!tf_) {return;}
     geometry_msgs::msg::TransformStamped tf;
     tf.header = odom.header;
     tf.child_frame_id = "base_link";
-    tf.transform.translation.x = x_;
-    tf.transform.translation.y = y_;
+    tf.transform.translation.x = x_m_;
+    tf.transform.translation.y = y_m_;
     tf.transform.rotation = odom.pose.pose.orientation;
     tf_->sendTransform(tf);
   }
@@ -304,11 +359,11 @@ private:
   std::string stm_ip_;
   int cmd_port_ = proto::kDefaultCmdPort;
   sockaddr_in stm_addr_{};
-  double wheel_radius_ = 0.05, track_width_ = 0.30, counts_per_rev_ = 537.6;
-  double rpm_target_ = 100.0, cmd_timeout_ = 0.5, v_max_ = 0.0;
-  bool use_imu_yaw_ = true, have_cmd_ = false, have_diag_ = false, tx_ok_ = true,
-    have_prev_ = false;
-  double lin_ = 0.0, ang_ = 0.0, x_ = 0.0, y_ = 0.0, yaw_ = 0.0;
+  double wheel_radius_m_ = 0.05, track_width_m_ = 0.30, counts_per_rev_ = 537.6;
+  double rpm_target_ = 100.0, cmd_timeout_sec_ = 0.5, v_max_mps_ = 0.0, imu_yaw_offset_deg_ = 0.0;
+  bool use_imu_yaw_ = false, publish_tf_ = true, have_cmd_ = false, have_diag_ = false,
+    tx_ok_ = true, have_prev_ = false;
+  double lin_mps_ = 0.0, ang_rad_s_ = 0.0, x_m_ = 0.0, y_m_ = 0.0, yaw_rad_ = 0.0;
   uint8_t seq_ = 0, diag_ = 0;
   SteadyClock::time_point last_cmd_{}, last_diag_{}, auto_until_{}, manual_until_{};
   std::array<int32_t, 4> prev_enc_{};
@@ -318,6 +373,7 @@ private:
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr rpm_pub_, cur_pub_;
   rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr flags_pub_, mode_pub_;
+  std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_;
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_sub_;
   rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr diag_sub_;
