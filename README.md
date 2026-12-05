@@ -25,20 +25,21 @@ Workspace ROS 2 (C++17) dan firmware STM32F407VGTX (`PatrolSTM`) untuk robot pat
 | --- | --- | --- | --- |
 | Sub (`bridge`) | `/cmd_vel` | `geometry_msgs/msg/Twist` | Perintah kecepatan linear/angular (timeout default `0.5` s) |
 | Sub (`bridge`) | `/patrol/diag` | `std_msgs/msg/UInt8` | Uji satu kanal PWM (`1..8`), `0` normal |
-| Pub (`bridge`) | `/imu/data` | `sensor_msgs/msg/Imu` | Orientasi & gyro/akselerasi BNO08x (heading kompas -> yaw ROS REP-103) |
-| Pub (`bridge`) | `/odom` + TF `odom -> base_link` | `nav_msgs/msg/Odometry` | Odometri encoder (`dt` dari `tick_ms` STM32) |
+| Pub (`bridge`) | `/imu/data` + TF statis `base_link -> imu_link` | `sensor_msgs/msg/Imu` | Orientasi & gyro/akselerasi BNO08x (heading kompas -> yaw ROS REP-103 ENU) |
+| Pub (`bridge`) | `/odom` (+ TF `odom -> base_link` saat `use_integrator:=false`) | `nav_msgs/msg/Odometry` | Odometri murni encoder (`dt` dari `tick_ms` STM32, tanpa double-counting IMU) |
 | Pub (`bridge`) | `/wheel_rpm` | `std_msgs/msg/Float32MultiArray` | RPM 4 roda `[FL, RL, FR, RR]` |
 | Pub (`bridge`) | `/patrol/current` | `std_msgs/msg/Float32MultiArray` | Arus 2 kanal ACS758 (saat flag `ACS_OK` aktif) |
 | Pub (`bridge`) | `/patrol/flags`, `/patrol/mode` | `std_msgs/msg/UInt8` | Bitmask status firmware & mode (`0=MANUAL`, `1=AUTO`) |
 | Service (`bridge`) | `/patrol/set_manual`, `/patrol/set_auto` | `std_srvs/srv/Trigger` | Pindah mode robot (tombol R1=`btn 5`, R2=`btn 7` di joystick) |
-| Pub (`integrator`) | `/integrator/state`, `/integrator/heading_deg` | `std_msgs/msg/String` (JSON), `Float64` | Status kesehatan (`NO_DATA`/`DEGRADED`/`OK`) & heading fusi `[0, 360)` |
-| Sub opsional (`integrator`) | `/gps/fix`, `/gps/hdop`, `/odometry/filtered`, `/robot/heading` | `NavSatFix`, `Float32`, `Odometry`, `Float64` | Aman bila belum tersedia (tanpa error/spam log) |
+| Pub (`integrator`) | `/odometry/filtered` + TF `map -> odom -> base_link` | `nav_msgs/msg/Odometry` | Estimasi Dual 2D EKF (`LOCAL_EKF` IMU+Encoder; otomatis `GLOBAL_EKF` saat GPS valid) |
+| Pub (`integrator`) | `/odometry/gps`, `/integrator/state`, `/integrator/heading_deg` | `Odometry`, `String` (JSON), `Float64` | Posisi ENU GPS (saat fix valid), status kesehatan & mode lokalisasi, heading fusi `[0, 360)` |
+| Sub opsional (`integrator`) | `/gps/fix`, `/gps/hdop`, `/robot/heading` | `NavSatFix`, `Float32`, `Float64` | Plug-and-play GPS (aman bila belum tersedia, tanpa error/spam log) |
 
-**Argumen `patrol.launch.py`:** `stm_ip:=192.168.0.50`, `manual_dev:=auto` (atau `/dev/input/js0`), `manual_x:=0`, `manual_y:=1`, `btn_manual:=5`, `btn_auto:=7`, `deadzone:=0.12`, `invert_x:=true`, `invert_y:=true`, `wheel_radius:=0.05`, `track_width:=0.30`, `rpm_target:=100.0`, `use_integrator:=true`.
+**Argumen `patrol.launch.py`:** `stm_ip:=192.168.0.50`, `manual_dev:=auto` (atau `/dev/input/js0`), `manual_x:=0`, `manual_y:=1`, `btn_manual:=5`, `btn_auto:=7`, `deadzone:=0.12`, `invert_x:=true`, `invert_y:=true`, `wheel_radius:=0.05`, `track_width:=0.30`, `rpm_target:=100.0`, `use_integrator:=true`, `imu_yaw_offset_deg:=0.0`, `max_hdop:=5.0`.
 
 ---
 
-## 2. Diagram Arsitektur
+## 2. Diagram Arsitektur & Kontrak GPS Plug-and-Play
 
 ```mermaid
 flowchart LR
@@ -47,10 +48,15 @@ flowchart LR
     BRIDGE -->|"UDP 5000<br/>CmdPacket (10 B)"| STM["STM32F407 + W5500<br/>192.168.0.50"]
     STM -->|"UDP 5001<br/>TelemPacket (54 B)"| BRIDGE
 
-    BRIDGE -->|"/imu/data, /odom, /tf<br/>/wheel_rpm, /patrol/*"| INT["patrol_integrator_node<br/>(opsional)"]
-    OPT["GPS / EKF Eksternal<br/>(opsional)"] -.->|"/gps/*, /odometry/filtered"| INT
-    INT --> OUT["/integrator/state (JSON)<br/>/integrator/heading_deg"]
+    BRIDGE -->|"/imu/data, /odom<br/>TF statis base_link->imu_link"| INT["patrol_integrator_node<br/>(Dual 2D EKF: Local + Global)"]
+    GPS["GPS Firmware / Bridge<br/>(plug-and-play)"] -.->|"/gps/fix, /gps/hdop"| INT
+    INT --> OUT["/odometry/filtered, /odometry/gps<br/>TF map->odom->base_link<br/>/integrator/state, /integrator/heading_deg"]
 ```
+
+- **Dual 2D EKF (C++17 murni tanpa dependensi eksternal):** `ekf_odom` memfusi kecepatan encoder (`/odom.twist`) + gyro Z & yaw magnetometer (`/imu/data`) untuk TF `odom -> base_link` yang halus; `ekf_map` menambahkan fusi posisi GPS ENU untuk `/odometry/filtered` dan TF `map -> odom`. Tanpa GPS, `map -> odom` bernilai identitas (`LOCAL_EKF`). Saat GPS valid pertama masuk, datum ENU terkunci otomatis di pose EKF saat itu (*zero-jump*) dan berpindah ke `GLOBAL_EKF` (`OK`).
+- **Kontrak Integrasi GPS Plug-and-Play** (siap dipakai tanpa ubah kode Integrator):
+  - `/gps/fix` (`sensor_msgs/msg/NavSatFix`): `status.status >= 0` (`STATUS_FIX`), `latitude` & `longitude` WGS84 derajat desimal valid (bukan `NaN`/Null Island `(0,0)`), `position_covariance_type = 0` jika memakai `/gps/hdop` (atau `1`/`2` dengan variansi Timur `[0]` & Utara `[4]` dalam $\text{m}^2$ sebagai *fallback*).
+  - `/gps/hdop` (`std_msgs/msg/Float32`): `data` nilai HDOP tanpa satuan (`> 0.0` dan `<= max_hdop`, default `5.0`), otomatis dipetakan ke kovariansi EKF $\sigma = \max(0.5,\; \text{HDOP} \times 1.5)\text{ m}$.
 
 ---
 
@@ -435,4 +441,4 @@ ros2 service call /patrol/set_auto   std_srvs/srv/Trigger {}
 | Telemetri kosong (`/odom`, `/patrol/flags` tidak muncul) | IP host bukan `192.168.0.28`, kabel LAN putus, atau port UDP `5001` sedang dipakai proses lain | Cek `ip -4 addr`, `ping 192.168.0.50`, dan pastikan hanya ada satu instance `patrol_bridge_node` |
 | Joystick tidak terbaca atau log `Akses ditolak` | Belum tercolok, user belum masuk grup `input` (native), atau kontainer tanpa cgroup rule | Cek `ls -l /dev/input/js*`; di native tambahkan `usermod -aG input $USER`; di Docker jalankan via `./scripts/run_docker.sh` (`--device-cgroup-rule='c 13:* rmw'`); cabut-pasang akan otomatis tersambung ulang |
 | `patrol/set_auto` berhasil dipanggil tapi `/patrol/mode` tetap `0` | Firmware menolak `AUTO` jika IMU belum `OK`, robot miring (`TILT`), atau mode `diag` aktif | Pantau `/patrol/flags` (`bit0=IMU_OK`, `bit5=TILT`, `bit3=DIAG`) |
-| `/integrator/state` berstatus `NO_DATA` atau `DEGRADED` | Normal saat GPS/EKF belum terpasang: `NO_DATA` bila belum ada input sama sekali; `DEGRADED` bila hanya `/imu/data` + `/odom` aktif | Jalankan dengan `use_integrator:=false` bila belum memakai GPS/EKF, atau biarkan `DEGRADED` (heading tetap aktif dari `IMU`) |
+| `/integrator/state` berstatus `NO_DATA` atau `DEGRADED` | Normal saat GPS belum terpasang: `NO_DATA` bila belum ada sensor masuk; `DEGRADED` (`LOCAL_EKF`) bila IMU + encoder aktif dan menunggu fix GPS | Biarkan `LOCAL_EKF` aktif (EKF + TF `map->odom->base_link` sudah berjalan penuh), atau gunakan `use_integrator:=false` untuk mode manual paling ringan |
