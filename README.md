@@ -58,6 +58,7 @@ flowchart LR
 
 ```text
 patrol_ws/
+├── .vscode/                  # Konfigurasi portabel VS Code (ekstensi, IntelliSense, task build)
 ├── docker/
 │   └── Dockerfile            # Image minimal ros:humble-ros-base (arm64 & amd64)
 ├── scripts/
@@ -119,48 +120,76 @@ Ubuntu 20.04 (L4T 35.4.1) tidak memiliki paket `apt` resmi untuk ROS 2 Humble/Ja
 
 ---
 
-### B. Setup di Laptop Saja (Tanpa Jetson)
+### B. Setup di Laptop (Development & Laptop-Only)
 
-Cocok untuk pengembangan harian, simulasi/uji langsung ke STM32 lewat port LAN/USB-Ethernet laptop, serta kompilasi native di Ubuntu 22.04/24.04.
+Laptop (`amd64`) berfungsi sebagai mesin pengembangan utama (**VS Code** untuk ROS 2 C++17 di `src/`, **STM32CubeIDE** untuk firmware di `firmware/PatrolSTM`), sekaligus dapat langsung menguji robot tanpa Jetson lewat port LAN/USB-Ethernet.
 
-1. **Prasyarat (pilih salah satu):**
-   - **Native ROS 2** (Ubuntu 22.04 Humble atau Ubuntu 24.04 Jazzy):
-     ```bash
-     # Ganti $ROS_DISTRO dengan humble atau jazzy
-     source /opt/ros/$ROS_DISTRO/setup.bash
-     sudo usermod -aG input "$USER"   # akses /dev/input/js0 (logout/login agar aktif)
-     ```
-   - **Docker:** cukup pastikan Docker terpasang, lalu ikuti langkah `./scripts/run_docker.sh` sama seperti di Jetson.
+#### 1. Prasyarat Laptop (`amd64`)
 
-2. **Clone & atur IP statis Ethernet / USB-LAN laptop ke STM32:**
+- **OS & ROS 2:** Ubuntu 22.04 (**ROS 2 Humble**) atau Ubuntu 24.04 (**ROS 2 Jazzy**) dengan `colcon` (`python3-colcon-common-extensions`) dan `rosdep`, atau gunakan Docker (`./scripts/run_docker.sh`).
+- **IDE:** **VS Code** dan **STM32CubeIDE** (versi Linux `x86_64` — installer resmi STM32CubeIDE otomatis memasang *udev rules* ST-Link).
+- **Hak akses perangkat Linux (cukup sekali, lalu logout/login):**
+  ```bash
+  sudo usermod -aG input "$USER"              # baca /dev/input/js0 (joystick)
+  sudo usermod -aG dialout,plugdev "$USER"    # akses USB/serial & ST-Link
+  ```
+  *(Jika ST-Link belum terdeteksi di Linux, pastikan paket `stlink-tools` atau udev rules bawaan STM32CubeIDE di `/etc/udev/rules.d/49-stlinkv*.rules` aktif, lalu jalankan `sudo udevadm control --reload-rules && sudo udevadm trigger`.)*
+
+#### 2. Setup VS Code untuk ROS 2 (`src/`) & Uji Lokal
+
+1. Clone repositori dan buka di VS Code:
    ```bash
    git clone https://github.com/FauzanAugustio28/patrol-robot.git ~/patrol_ws
    cd ~/patrol_ws
-   nmcli device status                  # cari nama port LAN, mis. enp3s0 atau enx...
-   sudo ./scripts/setup_stm32_net.sh <NAMA_INTERFACE>
+   code .
    ```
-
-3. **Pasang dependensi (native) & kompilasi:**
+2. Saat VS Code membuka folder, klik **Install All** pada notifikasi ekstensi rekomendasi (`.vscode/extensions.json`: **C/C++**, **CMake Tools**, dan **ROS 2**).
+3. Pasang dependensi ROS 2 (cukup sekali), lalu build dengan ekspor `compile_commands.json` agar IntelliSense C++17 & header `rclcpp` terbaca bersih tanpa error merah:
    ```bash
-   source /opt/ros/$ROS_DISTRO/setup.bash
+   source /opt/ros/$ROS_DISTRO/setup.bash      # humble atau jazzy
    rosdep install --from-paths src --ignore-src -r -y
-   colcon build --symlink-install
-   source install/setup.bash
+   colcon build --symlink-install --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
    ```
-   > **Catatan:** Jika berpindah antara build native (Jazzy) dan Docker (Humble) pada folder yang sama, hapus artefak build terlebih dahulu: `rm -rf build install log`.
-
-4. **Jalankan secara lokal (native):**
+   > **Shortcut VS Code:** Cukup tekan **`Ctrl+Shift+B`** untuk menjalankan task `colcon: build` di `.vscode/tasks.json` (otomatis men-source ROS 2 dan memperbarui `build/compile_commands.json` yang dirujuk `.vscode/settings.json`). Jika berpindah antara build native (Jazzy) dan Docker (Humble), bersihkan dulu dengan `rm -rf build install log` (atau task `colcon: clean build`).
+4. **Uji lokal di laptop saja (langsung ke STM32 tanpa Jetson):**
    ```bash
+   nmcli device status                         # cari port Ethernet / USB-LAN (mis. enp3s0 / enx...)
+   sudo ./scripts/setup_stm32_net.sh <NAMA_INTERFACE>
    source /opt/ros/$ROS_DISTRO/setup.bash
    source ~/patrol_ws/install/setup.bash
    ros2 launch patrol_bridge patrol.launch.py use_integrator:=false
    ```
 
----
+#### 3. Setup STM32CubeIDE untuk Firmware (`firmware/PatrolSTM`)
 
-### Catatan Workflow Hybrid (Firmware STM32)
+> **Peringatan Penting:** **Jangan** menjadikan root `patrol_ws` (atau `firmware/PatrolSTM`) sebagai *workspace* STM32CubeIDE agar folder `.metadata/` tidak mengotori repositori. Gunakan direktori workspace terpisah, misalnya `~/STM32CubeIDE/workspace_patrol`.
 
-Flashing dan modifikasi `firmware/PatrolSTM` tetap dilakukan dari **STM32CubeIDE** (ST-LINK) di laptop. Selama IP host tetap `192.168.0.28` dan IP STM32 `192.168.0.50` (`firmware/PatrolSTM/Core/Inc/config.h`), Jetson dan laptop dapat bergantian mengendalikan robot lewat kabel Ethernet tanpa perlu flash ulang firmware.
+1. Buka **STM32CubeIDE** dan pilih workspace terpisah (mis. `~/STM32CubeIDE/workspace_patrol`).
+2. Import proyek firmware: pilih **File -> Open Projects from File System...** (atau **File -> Import -> General -> Existing Projects into Workspace** dengan opsi *Copy projects into workspace* **tidak** dicentang), lalu arahkan ke `~/patrol_ws/firmware/PatrolSTM`. Proyek bernama **`Patrol`** akan muncul di Project Explorer.
+3. **Konfigurasi jaringan firmware:** buka `firmware/PatrolSTM/Core/Inc/config.h` bila perlu memeriksa/mengubah:
+   - `NET_IP` (`192.168.0.50` — IP STM32/W5500, dipasangkan dengan argumen `stm_ip` di ROS 2)
+   - `PC_IP` (`192.168.0.28` — IP tujuan telemetri ke Jetson/laptop)
+   - `CMD_PORT` (`5000`) & `TELEM_PORT` (`5001`)
+4. **Build & Flash via ST-Link:**
+   - Hubungkan ST-Link ke board STM32F407VGTX.
+   - Klik **Project -> Build Project** (ikon palu) untuk kompilasi `Debug/Patrol.elf`.
+   - Klik **Run -> Debug** (ikon serangga) atau **Run -> Run** untuk mem-flash firmware ke MCU (konfigurasi `Patrol Debug` sudah mengaktifkan *Live Expressions*).
+
+#### 4. Alur Kerja Harian (Laptop Dev -> GitHub -> Jetson Runtime)
+
+1. **Edit ROS 2 di laptop:** ubah kode C++17 / launch di VS Code (`src/`).
+2. **Build & verifikasi lokal:** tekan `Ctrl+Shift+B` (`colcon build --symlink-install --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`) dan uji lokal di laptop.
+3. **Sinkronisasi ke GitHub:** `git add`, `git commit`, lalu `git push` (artefak build ROS 2 & STM32CubeIDE otomatis diabaikan `.gitignore`).
+4. **Update di Jetson AGX Xavier:**
+   ```bash
+   cd ~/patrol_ws
+   git pull
+   ./scripts/run_docker.sh colcon build --symlink-install
+   ./scripts/run_docker.sh ros2 launch patrol_bridge patrol.launch.py use_integrator:=false
+   ```
+5. **Perubahan firmware STM32:** edit, build, dan flash langsung dari STM32CubeIDE di laptop via ST-Link; selama IP tetap `192.168.0.28` <-> `192.168.0.50` dan format paket UDP tidak berubah, Jetson langsung bisa berkomunikasi tanpa perubahan tambahan.
+
+> **Mengapa VS Code & STM32CubeIDE hanya dipasang di laptop?** STM32CubeIDE hanya tersedia resmi untuk arsitektur `amd64`/`x86_64` (tidak mendukung `arm64` Jetson), dan menjaga Jetson tetap *headless* murni menghemat RAM, daya baterai, serta sisa eMMC ~20 GB untuk runtime robot.
 
 ---
 
