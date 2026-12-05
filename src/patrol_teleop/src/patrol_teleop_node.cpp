@@ -1,4 +1,6 @@
+#include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <memory>
 #include <stdexcept>
@@ -8,134 +10,162 @@
 #include "rclcpp/rclcpp.hpp"
 #include "std_srvs/srv/trigger.hpp"
 
-#include "input.h"
+#include "input.hpp"
 
 using namespace std::chrono_literals;
 
-namespace {
+namespace
+{
 
 constexpr double kPi = 3.14159265358979323846;
 volatile sig_atomic_t g_sigExit = 0;
 
-void onExitSignal(int)
-{
-  g_sigExit = 1;
-}
+bool isPositive(double v) noexcept {return std::isfinite(v) && v > 0.0;}
+void onExitSignal(int) {g_sigExit = 1;}
 
 void installExitSignals()
 {
   struct sigaction sa{};
   sa.sa_handler = onExitSignal;
   sigemptyset(&sa.sa_mask);
-  sigaction(SIGINT,  &sa, nullptr);
-  sigaction(SIGTERM, &sa, nullptr);
-  sigaction(SIGHUP,  &sa, nullptr);
+  for (int sig : {SIGINT, SIGTERM, SIGHUP}) {
+    sigaction(sig, &sa, nullptr);
+  }
 }
 
-} // namespace
+}  // namespace
 
 class PatrolTeleop : public rclcpp::Node
 {
 public:
-  PatrolTeleop() : Node("patrol_teleop")
+  PatrolTeleop()
+  : Node("patrol_teleop")
   {
-    // Harus SAMA dengan parameter patrol_bridge, karena Twist dikonversi balik ke -1..+1 di sana.
+    // Must match patrol_bridge kinematics because Twist is normalized back to [-1, +1] there.
     const double radius = declare_parameter<double>("wheel_radius", 0.05);
-    track_              = declare_parameter<double>("track_width", 0.30);
-    const double rpm    = declare_parameter<double>("rpm_target", 100.0);
-    if (radius <= 0.0 || track_ <= 0.0 || rpm <= 0.0) {
+    track_ = declare_parameter<double>("track_width", 0.30);
+    const double rpm = declare_parameter<double>("rpm_target", 100.0);
+    if (!isPositive(radius) || !isPositive(track_) || !isPositive(rpm)) {
       RCLCPP_FATAL(get_logger(), "Parameter wheel_radius, track_width, dan rpm_target harus > 0");
       throw std::invalid_argument("invalid kinematics parameter");
     }
     v_max_ = rpm * 2.0 * kPi * radius / 60.0;
 
-    const std::string manual_dev = declare_parameter<std::string>("manual_dev", "/dev/input/js0");
+    manual_dev_ = declare_parameter<std::string>("manual_dev", "/dev/input/js0");
     const int manual_x = declare_parameter<int>("manual_x", 0);
     const int manual_y = declare_parameter<int>("manual_y", 1);
-    const int btn_man  = declare_parameter<int>("btn_manual", 5);   // R1
-    const int btn_aut  = declare_parameter<int>("btn_auto", 7);     // R2
-    if (manual_dev.empty() || manual_x < 0 || manual_y < 0 || manual_x == manual_y ||
-        btn_man < 0 || btn_aut < 0 || btn_man == btn_aut) {
+    const int btn_man = declare_parameter<int>("btn_manual", 5);
+    const int btn_aut = declare_parameter<int>("btn_auto", 7);
+    if (manual_dev_.empty() || manual_x < 0 || manual_y < 0 || manual_x == manual_y ||
+      btn_man < 0 || btn_aut < 0 || btn_man == btn_aut)
+    {
       RCLCPP_FATAL(get_logger(), "Konfigurasi parameter input manual tidak valid");
       throw std::invalid_argument("invalid manual input parameter");
     }
-    input_.configureManual(manual_dev, manual_x, manual_y, btn_man, btn_aut);
+    input_.configureManual(manual_dev_, manual_x, manual_y, btn_man, btn_aut);
 
-    cmd_pub_    = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 10);
-    auto_cli_   = create_client<std_srvs::srv::Trigger>("patrol/set_auto");
+    cmd_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 10);
+    auto_cli_ = create_client<std_srvs::srv::Trigger>("patrol/set_auto");
     manual_cli_ = create_client<std_srvs::srv::Trigger>("patrol/set_manual");
+    timer_ = create_wall_timer(20ms, [this]() {tick();});
 
-    timer_ = create_wall_timer(20ms, [this]() { tick(); });
-
-    RCLCPP_INFO(get_logger(), "==========================================");
-    RCLCPP_INFO(get_logger(), " Patrol Teleop (Mode Manual) Aktif");
-    RCLCPP_INFO(get_logger(), " Device   : %s (axis X=%d, Y=%d)", manual_dev.c_str(), manual_x, manual_y);
-    RCLCPP_INFO(get_logger(), " Tombol   : R1/btn=%d (MANUAL) | R2/btn=%d (AUTO)", btn_man, btn_aut);
-    RCLCPP_INFO(get_logger(), " Keluar   : Ctrl+C");
-    RCLCPP_INFO(get_logger(), "==========================================");
+    RCLCPP_INFO(
+      get_logger(), "Patrol Teleop aktif | dev=%s (X=%d, Y=%d) | MANUAL=btn%d, AUTO=btn%d",
+      manual_dev_.c_str(), manual_x, manual_y, btn_man, btn_aut);
   }
 
-  ~PatrolTeleop() override { input_.shutdown(); }
+  ~PatrolTeleop() override {input_.shutdown();}
 
 private:
   using SteadyClock = std::chrono::steady_clock;
 
+  void logConnectionState(bool present, int err)
+  {
+    const bool perm_err = (err == EACCES || err == EPERM);
+    if (!have_state_ || present != prev_present_) {
+      if (present) {
+        RCLCPP_INFO(get_logger(), "Kontroler %s terhubung", manual_dev_.c_str());
+      } else if (have_state_) {
+        RCLCPP_WARN(
+          get_logger(), "Kontroler %s terputus; stop aman & menunggu sambungan ulang...",
+          manual_dev_.c_str());
+      } else {
+        RCLCPP_WARN(
+          get_logger(),
+          perm_err ? "Akses ke %s ditolak (cek grup 'input' / cgroup Docker)" :
+          "Kontroler %s belum tercolok; menunggu sambungan...",
+          manual_dev_.c_str());
+      }
+      have_state_ = true; prev_present_ = present; prev_err_ = err;
+    } else if (!present && err != prev_err_) {
+      if (perm_err) {
+        RCLCPP_WARN(
+          get_logger(), "Akses ke %s ditolak (cek grup 'input' / cgroup Docker)",
+          manual_dev_.c_str());
+      }
+      prev_err_ = err;
+    }
+  }
+
   void tick()
   {
-    const InputState in = input_.poll();
     if (g_sigExit) {
       cmd_pub_->publish(geometry_msgs::msg::Twist{});
       input_.shutdown();
       rclcpp::shutdown();
       return;
     }
+
+    const bool was_present = have_state_ && prev_present_;
+    const InputState in = input_.poll();
+    logConnectionState(in.manualPresent, input_.lastOpenError());
+
     const auto now = SteadyClock::now();
+    if (was_present && !in.manualPresent) {stop_until_ = now + 200ms;}
+    if (in.btnAuto && !prev_auto_) {callTrigger(auto_cli_);}
+    if (in.btnManual && !prev_manual_) {callTrigger(manual_cli_);}
+    prev_auto_ = in.btnAuto; prev_manual_ = in.btnManual;
 
-    // Mode: panggil service sekali saat tombol baru ditekan (bridge menahan tombol 0,3 detik ke firmware).
-    if (in.btnAuto   && !prev_auto_)   { callTrigger(auto_cli_); }
-    if (in.btnManual && !prev_manual_) { callTrigger(manual_cli_); }
-    prev_auto_   = in.btnAuto;
-    prev_manual_ = in.btnManual;
-
-    // Terbitkan Twist nol sesaat saat kontrol dilepas agar berhenti tanpa menunggu timeout.
-    geometry_msgs::msg::Twist t;
+    geometry_msgs::msg::Twist twist;
     if (in.manualActive) {
-      t.linear.x  = in.v * v_max_;
-      t.angular.z = in.w * 2.0 * v_max_ / track_;
-      cmd_pub_->publish(t);
+      twist.linear.x = in.v * v_max_;
+      twist.angular.z = in.w * 2.0 * v_max_ / track_;
+      cmd_pub_->publish(twist);
       stop_until_ = now + 200ms;
-      RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 500,
-        "[PUB /cmd_vel] Kontrol manual aktif -> lin=%.2f m/s, ang=%.2f rad/s",
-        t.linear.x, t.angular.z);
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 500, "[PUB /cmd_vel] lin=%.2f m/s, ang=%.2f rad/s",
+        twist.linear.x, twist.angular.z);
     } else if (now < stop_until_) {
-      cmd_pub_->publish(t);
+      cmd_pub_->publish(twist);
     }
   }
 
-  void callTrigger(const rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr &c)
+  void callTrigger(const rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr & client)
   {
-    if (!c->service_is_ready()) {
+    if (!client->service_is_ready()) {
       RCLCPP_WARN(get_logger(), "Service mode belum siap (patrol_bridge sudah jalan?)");
       return;
     }
-    c->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+    client->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
   }
 
   Input input_;
-  double track_, v_max_;
-  bool prev_auto_ = false, prev_manual_ = false;
+  std::string manual_dev_;
+  double track_ = 0.30, v_max_ = 0.0;
+  bool have_state_ = false, prev_present_ = false, prev_auto_ = false, prev_manual_ = false;
+  int prev_err_ = 0;
   SteadyClock::time_point stop_until_{};
-
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_pub_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr auto_cli_, manual_cli_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 
-int main(int argc, char **argv)
+int main(int argc, char ** argv)
 {
+  // Disable rclcpp's default signal handler so we can publish a zero Twist before shutting down.
   rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
   installExitSignals();
   rclcpp::spin(std::make_shared<PatrolTeleop>());
-  if (rclcpp::ok()) { rclcpp::shutdown(); }
+  if (rclcpp::ok()) {rclcpp::shutdown();}
   return 0;
 }
