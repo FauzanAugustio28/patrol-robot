@@ -1,53 +1,60 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
+    def arg(name, default, desc):
+        return DeclareLaunchArgument(name, default_value=default, description=desc)
+
+    def param(name, value_type):
+        return ParameterValue(LaunchConfiguration(name), value_type=value_type)
+
     args = [
-        DeclareLaunchArgument('stm_ip', default_value='192.168.0.50',
-                              description='IP modul Ethernet W5500 pada STM32'),
-        DeclareLaunchArgument('manual_dev', default_value='auto',
-                              description='Device joystick Linux (auto atau /dev/input/jsN)'),
-        DeclareLaunchArgument('manual_x', default_value='0',
-                              description='Indeks axis steering joystick'),
-        DeclareLaunchArgument('manual_y', default_value='1',
-                              description='Indeks axis throttle joystick'),
-        DeclareLaunchArgument('btn_manual', default_value='5',
-                              description='Indeks tombol mode MANUAL (R1)'),
-        DeclareLaunchArgument('btn_auto', default_value='7',
-                              description='Indeks tombol mode AUTO (R2)'),
-        DeclareLaunchArgument('deadzone', default_value='0.12',
-                              description='Deadzone stik joystick (0.0..0.95)'),
-        DeclareLaunchArgument('invert_x', default_value='true',
-                              description='Balik arah axis X (kiri=+yaw ROS)'),
-        DeclareLaunchArgument('invert_y', default_value='true',
-                              description='Balik arah axis Y (atas=+maju ROS)'),
-        DeclareLaunchArgument('wheel_radius', default_value='0.05',
-                              description='Radius roda (meter), sama untuk bridge dan teleop'),
-        DeclareLaunchArgument('track_width', default_value='0.30',
-                              description='Jarak antar roda kiri-kanan (meter)'),
-        DeclareLaunchArgument('rpm_target', default_value='100.0',
-                              description='Target RPM maksimum'),
-        DeclareLaunchArgument('use_integrator', default_value='true',
-                              description='Jalankan patrol_integrator_node bersama bridge/teleop'),
+        arg('stm_ip', '192.168.0.50', 'IP modul Ethernet W5500 pada STM32'),
+        arg('manual_dev', 'auto', 'Device joystick Linux (auto atau /dev/input/jsN)'),
+        arg('manual_x', '0', 'Indeks axis steering joystick'),
+        arg('manual_y', '1', 'Indeks axis throttle joystick'),
+        arg('btn_manual', '5', 'Indeks tombol mode MANUAL (R1)'),
+        arg('btn_auto', '7', 'Indeks tombol mode AUTO (R2)'),
+        arg('deadzone', '0.12', 'Deadzone stik joystick (0.0..0.95)'),
+        arg('invert_x', 'true', 'Balik arah axis X (kiri=+yaw ROS)'),
+        arg('invert_y', 'true', 'Balik arah axis Y (atas=+maju ROS)'),
+        arg('wheel_radius', '0.05', 'Radius roda (meter), sama untuk bridge dan teleop'),
+        arg('track_width', '0.30', 'Jarak antar roda kiri-kanan (meter)'),
+        arg('rpm_target', '100.0', 'Target RPM maksimum'),
+        arg('use_integrator', 'true', 'Jalankan patrol_integrator_node + EKF internal'),
+        arg('imu_yaw_offset_deg', '0.0', 'Offset kalibrasi heading / deklinasi magnetik (deg)'),
+        arg('max_hdop', '5.0', 'Ambang maksimum HDOP agar data GPS diterima EKF'),
     ]
 
     kinematics = {
-        'wheel_radius': ParameterValue(LaunchConfiguration('wheel_radius'), value_type=float),
-        'track_width': ParameterValue(LaunchConfiguration('track_width'), value_type=float),
-        'rpm_target': ParameterValue(LaunchConfiguration('rpm_target'), value_type=float),
+        'wheel_radius': param('wheel_radius', float),
+        'track_width': param('track_width', float),
+        'rpm_target': param('rpm_target', float),
     }
+
+    # Only bridge or integrator owns odom -> base_link TF to avoid TF tree conflicts.
+    bridge_publish_tf = ParameterValue(
+        PythonExpression(["'", LaunchConfiguration('use_integrator'), "'.lower() != 'true'"]),
+        value_type=bool,
+    )
 
     bridge_node = Node(
         package='patrol_bridge',
         executable='patrol_bridge_node',
         name='patrol_bridge',
         output='screen',
-        parameters=[{**kinematics, 'stm_ip': LaunchConfiguration('stm_ip')}],
+        parameters=[{
+            **kinematics,
+            'stm_ip': LaunchConfiguration('stm_ip'),
+            'use_imu_yaw': False,
+            'publish_tf': bridge_publish_tf,
+            'imu_yaw_offset_deg': param('imu_yaw_offset_deg', float),
+        }],
     )
 
     teleop_node = Node(
@@ -58,13 +65,13 @@ def generate_launch_description():
         parameters=[{
             **kinematics,
             'manual_dev': LaunchConfiguration('manual_dev'),
-            'manual_x': ParameterValue(LaunchConfiguration('manual_x'), value_type=int),
-            'manual_y': ParameterValue(LaunchConfiguration('manual_y'), value_type=int),
-            'btn_manual': ParameterValue(LaunchConfiguration('btn_manual'), value_type=int),
-            'btn_auto': ParameterValue(LaunchConfiguration('btn_auto'), value_type=int),
-            'deadzone': ParameterValue(LaunchConfiguration('deadzone'), value_type=float),
-            'invert_x': ParameterValue(LaunchConfiguration('invert_x'), value_type=bool),
-            'invert_y': ParameterValue(LaunchConfiguration('invert_y'), value_type=bool),
+            'manual_x': param('manual_x', int),
+            'manual_y': param('manual_y', int),
+            'btn_manual': param('btn_manual', int),
+            'btn_auto': param('btn_auto', int),
+            'deadzone': param('deadzone', float),
+            'invert_x': param('invert_x', bool),
+            'invert_y': param('invert_y', bool),
         }],
     )
 
@@ -73,6 +80,11 @@ def generate_launch_description():
         executable='patrol_integrator_node',
         name='patrol_integrator',
         output='screen',
+        parameters=[{
+            'use_internal_ekf': True,
+            'publish_tf': True,
+            'max_hdop': param('max_hdop', float),
+        }],
         condition=IfCondition(LaunchConfiguration('use_integrator')),
     )
 

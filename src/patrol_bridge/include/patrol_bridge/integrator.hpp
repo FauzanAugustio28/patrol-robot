@@ -1,5 +1,5 @@
 // Copyright 2026 Patrol Robot Workspace
-// Pure C++17 WorldState fusion, validation, quaternion-to-yaw math, and watchdog logic.
+// Central WorldState aggregator, GPS-ready ENU pipeline, and dual local/global 2D EKF (C++17).
 #pragma once
 
 #include <algorithm>
@@ -7,28 +7,26 @@
 #include <cstdint>
 #include <initializer_list>
 
+#include "patrol_bridge/ekf2d.hpp"
+
 namespace patrol_bridge
 {
 
-inline constexpr double kPi = 3.14159265358979323846;
-inline constexpr double kRad2Deg = 180.0 / kPi;
-inline constexpr double kDeg2Rad = kPi / 180.0;
+inline constexpr double kRad2Deg = 180.0 / kPi, kDeg2Rad = kPi / 180.0;
+inline constexpr int64_t kNsPerSec = 1000000000LL;
+inline constexpr double kSecPerNs = 1e-9;
 
-inline double cleanZero(double v) noexcept {return (v == 0.0) ? 0.0 : v;}
+inline int64_t secToNs(double sec) noexcept
+{
+  return static_cast<int64_t>(std::llround(sec * static_cast<double>(kNsPerSec)));
+}
 
 inline bool allFinite(std::initializer_list<double> values) noexcept
 {
   return std::all_of(values.begin(), values.end(), [](double v) {return std::isfinite(v);});
 }
 
-inline double normalizeRad(double rad) noexcept
-{
-  if (!std::isfinite(rad)) {return 0.0;}
-  double a = std::remainder(rad, 2.0 * kPi);
-  if (a <= -kPi) {a += 2.0 * kPi;}
-  if (a > kPi) {a -= 2.0 * kPi;}
-  return cleanZero(a);
-}
+inline double normalizeRad(double rad) noexcept {return wrapPi(rad);}
 
 inline double normalizeDeg360(double deg) noexcept
 {
@@ -38,255 +36,289 @@ inline double normalizeDeg360(double deg) noexcept
   return (d >= 360.0 || d == 0.0) ? 0.0 : d;
 }
 
-inline double radToDeg360(double rad) noexcept
+inline double radToDeg360(double rad) noexcept {return normalizeDeg360(wrapPi(rad) * kRad2Deg);}
+
+inline bool isValidLatLon(double lat_deg, double lon_deg) noexcept
 {
-  return normalizeDeg360(normalizeRad(rad) * kRad2Deg);
+  constexpr double kNullIslandEpsDeg = 1e-6;  // reject uninitialized (0, 0) GPS reports
+  return allFinite({lat_deg, lon_deg}) &&
+         lat_deg >= -90.0 && lat_deg <= 90.0 && lon_deg >= -180.0 && lon_deg <= 180.0 &&
+         !(std::abs(lat_deg) < kNullIslandEpsDeg && std::abs(lon_deg) < kNullIslandEpsDeg);
 }
 
 inline bool quatToYaw(double qx, double qy, double qz, double qw, double & yaw_rad) noexcept
 {
+  constexpr double kMinQuatNormSq = 1e-12;
   if (!allFinite({qx, qy, qz, qw})) {return false;}
   const double norm_sq = qx * qx + qy * qy + qz * qz + qw * qw;
-  if (!std::isfinite(norm_sq) || norm_sq < 1e-12) {return false;}
+  if (!std::isfinite(norm_sq) || norm_sq < kMinQuatNormSq) {return false;}
   const double inv = 1.0 / std::sqrt(norm_sq);
   const double x = qx * inv, y = qy * inv, z = qz * inv, w = qw * inv;
   const double yaw = std::atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
   if (!std::isfinite(yaw)) {return false;}
-  yaw_rad = normalizeRad(yaw);
+  yaw_rad = wrapPi(yaw);
   return true;
 }
 
+// WGS84 local tangent plane conversion (ENU: +X = East, +Y = North) using ellipsoid radii RM/RN.
+inline void latLonToEnu(
+  double lat_deg, double lon_deg, double ref_lat_deg, double ref_lon_deg,
+  double & east_m, double & north_m) noexcept
+{
+  constexpr double kWgs84SemiMajorM = 6378137.0, kWgs84EccSq = 0.006694379990141316;
+  const double lat0 = ref_lat_deg * kDeg2Rad, sin0 = std::sin(lat0), cos0 = std::cos(lat0);
+  const double w2 = 1.0 - kWgs84EccSq * sin0 * sin0, w = std::sqrt(w2);
+  const double rn = kWgs84SemiMajorM / w, rm = kWgs84SemiMajorM * (1.0 - kWgs84EccSq) / (w * w2);
+  east_m = cleanZero(wrapPi((lon_deg - ref_lon_deg) * kDeg2Rad) * rn * cos0);
+  north_m = cleanZero((lat_deg - ref_lat_deg) * kDeg2Rad * rm);
+}
+
 enum class SystemHealth : uint8_t { NO_DATA = 0, DEGRADED, OK };
+enum class LocalizationMode : uint8_t { NONE = 0, LOCAL_EKF, GLOBAL_EKF };
 enum class HeadingSource : uint8_t { NONE = 0, EKF, HEADING, IMU };
 enum class HdopSource : uint8_t { NONE = 0, TOPIC, COVARIANCE };
 
+template<typename Enum, size_t N>
+inline const char * enumName(Enum val, const char * const (&names)[N]) noexcept
+{
+  const auto i = static_cast<size_t>(val);
+  return i < N ? names[i] : names[0];
+}
 inline const char * systemHealthName(SystemHealth h) noexcept
 {
-  static constexpr const char * kNames[] = {"NO_DATA", "DEGRADED", "OK"};
-  const auto i = static_cast<size_t>(h);
-  return i < 3 ? kNames[i] : "NO_DATA";
+  static constexpr const char * k[] = {"NO_DATA", "DEGRADED", "OK"};
+  return enumName(h, k);
 }
-
+inline const char * localizationModeName(LocalizationMode m) noexcept
+{
+  static constexpr const char * k[] = {"NONE", "LOCAL_EKF", "GLOBAL_EKF"};
+  return enumName(m, k);
+}
 inline const char * headingSourceName(HeadingSource src) noexcept
 {
-  static constexpr const char * kNames[] = {"NONE", "EKF", "HEADING", "IMU"};
-  const auto i = static_cast<size_t>(src);
-  return i < 4 ? kNames[i] : "NONE";
+  static constexpr const char * k[] = {"NONE", "EKF", "HEADING", "IMU"};
+  return enumName(src, k);
 }
-
 inline const char * hdopSourceName(HdopSource src) noexcept
 {
-  static constexpr const char * kNames[] = {"NONE", "TOPIC", "COVARIANCE"};
-  const auto i = static_cast<size_t>(src);
-  return i < 3 ? kNames[i] : "NONE";
+  static constexpr const char * k[] = {"NONE", "TOPIC", "COVARIANCE"};
+  return enumName(src, k);
 }
 
 struct IntegratorConfig
 {
-  double gps_timeout_sec = 2.0;
-  double imu_timeout_sec = 0.5;
-  double ekf_timeout_sec = 0.5;
-  double odom_timeout_sec = 0.5;
-  double max_hdop = 5.0;
-  bool heading_in_degrees = true;
+  double gps_timeout_sec = 2.0, imu_timeout_sec = 0.5, ekf_timeout_sec = 0.5;
+  double odom_timeout_sec = 0.5, max_hdop = 5.0;
+  double gps_hdop_scale_m = 1.5;       // 1-sigma per axis (m) per HDOP unit
+  double gps_min_std_m = 0.5;          // minimum GPS 1-sigma (m)
+  double gps_mahalanobis_gate = 16.0;  // 2-DOF chi^2 gate (~4 sigma) for multipath rejection
+  int gps_resync_rejects = 5;          // consistent gated GPS fixes before blackout resync
+  double imu_yaw_gate_rad = 0.52;      // ~30 deg gate against brief magnetic spikes
+  int imu_resync_rejects = 20;         // consistent gated IMU samples before smooth North lock
+  double default_imu_yaw_var = 0.02, default_imu_gz_var = 0.005;
+  double default_odom_vx_var = 0.02, default_odom_wz_var = 0.25;
+  bool use_internal_ekf = true, heading_in_degrees = true, has_fixed_datum = false;
+  double datum_lat_deg = 0.0, datum_lon_deg = 0.0;
+  Ekf2DConfig ekf_cfg{};
 
   bool isValid() const noexcept
   {
-    const auto pos = [](double v) {return std::isfinite(v) && v > 0.0;};
-    return pos(gps_timeout_sec) && pos(imu_timeout_sec) && pos(ekf_timeout_sec) &&
-           pos(odom_timeout_sec) && pos(max_hdop);
+    return allPositive({
+        gps_timeout_sec, imu_timeout_sec, ekf_timeout_sec, odom_timeout_sec, max_hdop,
+        gps_hdop_scale_m, gps_min_std_m, gps_mahalanobis_gate, imu_yaw_gate_rad,
+        default_imu_yaw_var, default_imu_gz_var, default_odom_vx_var, default_odom_wz_var}) &&
+           gps_resync_rejects >= 1 && imu_resync_rejects >= 1 &&
+           (!has_fixed_datum || isValidLatLon(datum_lat_deg, datum_lon_deg)) && ekf_cfg.isValid();
   }
 };
 
 struct GpsState
 {
-  bool valid = false, fix_ok = false, hdop_ok = false;
+  bool valid = false, fix_ok = false, hdop_ok = false, datum_ready = false, fused = false;
   double lat = 0.0, lon = 0.0, hdop = -1.0;
+  double x = 0.0, y = 0.0, var_x = 0.0, var_y = 0.0, sigma_m = 0.0;
   HdopSource hdop_source = HdopSource::NONE;
 };
-
 struct ImuState
 {
   bool valid = false;
   double heading_rad = 0.0, heading_deg = 0.0, yaw_rate_rad_s = 0.0, accel_x = 0.0, accel_y = 0.0;
 };
-
-struct HeadingState
-{
-  bool valid = false;
-  double rad = 0.0, deg = 0.0;
-};
-
+struct HeadingState {bool valid = false; double rad = 0.0, deg = 0.0;};
 struct EkfState
 {
   bool valid = false;
-  double x = 0.0, y = 0.0, heading_rad = 0.0, heading_deg = 0.0;
-  double vx = 0.0, vy = 0.0, wz = 0.0, cov_xy = 0.0, cov_yaw = 0.0;
+  double x = 0.0, y = 0.0, heading_rad = 0.0, heading_deg = 0.0, vx = 0.0, vy = 0.0, wz = 0.0;
+  double cov_x = 0.0, cov_y = 0.0, cov_xy = 0.0, cov_yaw = 0.0, cov_vx = 0.0, cov_wz = 0.0;
 };
-
 struct OdomState
 {
   bool valid = false;
   double x = 0.0, y = 0.0, yaw_rad = 0.0, yaw_deg = 0.0, vx = 0.0, wz = 0.0;
 };
-
 struct WorldState
 {
   SystemHealth system_status = SystemHealth::NO_DATA;
+  LocalizationMode localization_mode = LocalizationMode::NONE;
   GpsState gps;
   ImuState imu;
   HeadingState direct_heading;
   EkfState ekf;
   OdomState odom;
+  Pose2D odom_filtered_pose{}, map_to_odom{};
   double fused_heading_rad = 0.0, fused_heading_deg = 0.0;
   HeadingSource heading_source = HeadingSource::NONE;
+  bool gps_updated = false;
 };
 
 class PatrolIntegrator
 {
 public:
   explicit PatrolIntegrator(const IntegratorConfig & cfg = IntegratorConfig{})
-  : cfg_(cfg),
-    gps_timeout_ns_(secToNs(cfg.gps_timeout_sec)),
-    imu_timeout_ns_(secToNs(cfg.imu_timeout_sec)),
-    ekf_timeout_ns_(secToNs(cfg.ekf_timeout_sec)),
-    odom_timeout_ns_(secToNs(cfg.odom_timeout_sec)) {}
+  : cfg_(cfg), gps_timeout_ns_(secToNs(cfg.gps_timeout_sec)),
+    imu_timeout_ns_(secToNs(cfg.imu_timeout_sec)), ekf_timeout_ns_(secToNs(cfg.ekf_timeout_sec)),
+    odom_timeout_ns_(secToNs(cfg.odom_timeout_sec)), ekf_odom_(cfg.ekf_cfg), ekf_map_(cfg.ekf_cfg)
+  {
+    if (cfg_.has_fixed_datum) {anchorDatum(cfg_.datum_lat_deg, cfg_.datum_lon_deg, 0.0, 0.0);}
+  }
 
   bool onGpsFix(
-    double lat, double lon, int8_t fix_status, int8_t min_valid_status,
-    uint8_t cov_type, uint8_t unknown_cov_type, double cov_e, double cov_n, int64_t now_ns)
+    double lat_deg, double lon_deg, int8_t fix_status, int8_t min_valid_status,
+    uint8_t cov_type, uint8_t unknown_cov_type, double cov_e_m2, double cov_n_m2, int64_t stamp_ns)
   {
-    const bool fix_ok = allFinite({lat, lon}) &&
-      lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0 &&
-      fix_status >= min_valid_status;
-
+    const bool fix_ok = isValidLatLon(lat_deg, lon_deg) && fix_status >= min_valid_status;
     GpsFixSample sample{};
-    if (fix_ok) {sample.lat = cleanZero(lat); sample.lon = cleanZero(lon);}
-    if (cov_type != unknown_cov_type && allFinite({cov_e, cov_n}) &&
-      cov_e >= 0.0 && cov_n >= 0.0)
-    {
-      const double est = std::sqrt(cov_e + cov_n);
-      if (std::isfinite(est)) {sample.cov_hdop_ok = true; sample.cov_hdop = cleanZero(est);}
+    if (fix_ok) {sample.lat_deg = cleanZero(lat_deg); sample.lon_deg = cleanZero(lon_deg);}
+    if (cov_type != unknown_cov_type && allPositive({cov_e_m2, cov_n_m2})) {
+      const double est_hdop = std::sqrt(0.5 * (cov_e_m2 + cov_n_m2)) / cfg_.gps_hdop_scale_m;
+      if (std::isfinite(est_hdop) && est_hdop > 0.0) {
+        sample.cov_hdop_ok = true;
+        sample.cov_hdop = cleanZero(est_hdop);
+        sample.cov_e_m2 = cov_e_m2;
+        sample.cov_n_m2 = cov_n_m2;
+      }
     }
-    gps_fix_.store(sample, fix_ok, now_ns);
+    gps_fix_.store(sample, fix_ok, stamp_ns);
+    gps_pending_ = fix_ok;
     return fix_ok;
   }
 
-  bool onGpsHdop(double hdop, int64_t now_ns)
+  bool onGpsHdop(double hdop, int64_t stamp_ns)
   {
-    if (!std::isfinite(hdop) || hdop < 0.0) {gps_hdop_.store(-1.0, false, now_ns); return false;}
-    gps_hdop_.store(cleanZero(hdop), true, now_ns);
-    return true;
+    const bool ok = std::isfinite(hdop) && hdop > 0.0;
+    gps_hdop_.store(ok ? cleanZero(hdop) : -1.0, ok, stamp_ns);
+    return ok;
   }
 
   bool onImu(
-    double qx, double qy, double qz, double qw,
-    double yaw_rate, double ax, double ay, int64_t now_ns)
+    double qx, double qy, double qz, double qw, double yaw_rate_rad_s,
+    double ax_mps2, double ay_mps2, int64_t stamp_ns, double cov_yaw = 0.0, double cov_gz = 0.0)
   {
     double yaw = 0.0;
-    if (!quatToYaw(qx, qy, qz, qw, yaw) || !allFinite({yaw_rate, ax, ay})) {
-      imu_.invalidate(now_ns);
+    if (!quatToYaw(qx, qy, qz, qw, yaw) || !allFinite({yaw_rate_rad_s, ax_mps2, ay_mps2})) {
+      imu_.invalidate(stamp_ns);
       return false;
     }
     imu_.store(
-      {true, yaw, radToDeg360(yaw), cleanZero(yaw_rate), cleanZero(ax), cleanZero(ay)},
-      true, now_ns);
+      {true, yaw, radToDeg360(yaw), cleanZero(yaw_rate_rad_s),
+        cleanZero(ax_mps2), cleanZero(ay_mps2)}, true, stamp_ns);
+    if (cfg_.use_internal_ekf && advanceEkf(stamp_ns, imu_timeout_ns_)) {
+      updateBothScalar(Ekf2D::W, yaw_rate_rad_s, cov_gz, cfg_.default_imu_gz_var);
+      double r_yaw = 0.0;
+      if (resolveVar(cov_yaw, cfg_.default_imu_yaw_var, r_yaw)) {
+        fuseYawWithGate(yaw, r_yaw);
+        ekf_active_ = true;
+      }
+    }
     return true;
   }
 
-  bool onDirectHeading(double value, int64_t now_ns)
+  bool onDirectHeading(double value, int64_t stamp_ns)
   {
-    if (!std::isfinite(value)) {heading_.invalidate(now_ns); return false;}
-    const double rad = normalizeRad(cfg_.heading_in_degrees ? value * kDeg2Rad : value);
+    if (!std::isfinite(value)) {heading_.invalidate(stamp_ns); return false;}
+    const double rad = wrapPi(cfg_.heading_in_degrees ? value * kDeg2Rad : value);
     const double deg = cfg_.heading_in_degrees ? normalizeDeg360(value) : radToDeg360(rad);
-    heading_.store({true, rad, deg}, true, now_ns);
+    heading_.store({true, rad, deg}, true, stamp_ns);
+    if (cfg_.use_internal_ekf && !imu_.isFresh(stamp_ns, imu_timeout_ns_) &&
+      advanceEkf(stamp_ns, imu_timeout_ns_))
+    {
+      fuseYawWithGate(rad, cfg_.default_imu_yaw_var);
+      ekf_active_ = true;
+    }
     return true;
   }
 
   bool onEkf(
     double x, double y, double qx, double qy, double qz, double qw,
-    double vx, double vy, double wz, double cov_x, double cov_y, double cov_yaw, int64_t now_ns)
+    double vx, double vy, double wz, double cov_x, double cov_y, double cov_yaw, int64_t stamp_ns)
   {
     double yaw = 0.0;
-    if (!quatToYaw(qx, qy, qz, qw, yaw) ||
-      !allFinite({x, y, vx, vy, wz, cov_x, cov_y, cov_yaw}) ||
+    if (!quatToYaw(qx, qy, qz, qw, yaw) || !allFinite({x, y, vx, vy, wz, cov_x, cov_y, cov_yaw}) ||
       cov_x < 0.0 || cov_y < 0.0 || cov_yaw < 0.0)
     {
-      ekf_.invalidate(now_ns);
+      ekf_.invalidate(stamp_ns);
       return false;
     }
     ekf_.store(
       {true, cleanZero(x), cleanZero(y), yaw, radToDeg360(yaw), cleanZero(vx), cleanZero(vy),
-        cleanZero(wz), cleanZero(cov_x + cov_y), cleanZero(cov_yaw)},
-      true, now_ns);
+        cleanZero(wz), cleanZero(cov_x), cleanZero(cov_y), cleanZero(cov_x + cov_y),
+        cleanZero(cov_yaw), 0.0, 0.0}, true, stamp_ns);
     return true;
   }
 
   bool onOdom(
     double x, double y, double qx, double qy, double qz, double qw,
-    double vx, double wz, int64_t now_ns)
+    double vx_mps, double wz_rad_s, int64_t stamp_ns, double cov_vx = 0.0, double cov_wz = 0.0)
   {
     double yaw = 0.0;
-    if (!quatToYaw(qx, qy, qz, qw, yaw) || !allFinite({x, y, vx, wz})) {
-      odom_.invalidate(now_ns);
+    if (!quatToYaw(qx, qy, qz, qw, yaw) || !allFinite({x, y, vx_mps, wz_rad_s})) {
+      odom_.invalidate(stamp_ns);
       return false;
     }
     odom_.store(
-      {true, cleanZero(x), cleanZero(y), yaw, radToDeg360(yaw), cleanZero(vx), cleanZero(wz)},
-      true, now_ns);
+      {true, cleanZero(x), cleanZero(y), yaw, radToDeg360(yaw),
+        cleanZero(vx_mps), cleanZero(wz_rad_s)}, true, stamp_ns);
+    if (cfg_.use_internal_ekf && advanceEkf(stamp_ns, odom_timeout_ns_)) {
+      updateBothScalar(Ekf2D::V, vx_mps, cov_vx, cfg_.default_odom_vx_var);
+      updateBothScalar(Ekf2D::W, wz_rad_s, cov_wz, cfg_.default_odom_wz_var);
+    }
     return true;
   }
 
-  WorldState step(int64_t now_ns) const
+  WorldState step(int64_t now_ns)
   {
     WorldState out;
-    const bool fix_fresh = gps_fix_.isFresh(now_ns, gps_timeout_ns_);
-    const bool hdop_fresh = gps_hdop_.isFresh(now_ns, gps_timeout_ns_);
-    out.gps.fix_ok = fix_fresh && gps_fix_.valid;
-    if (out.gps.fix_ok) {out.gps.lat = gps_fix_.data.lat; out.gps.lon = gps_fix_.data.lon;}
-    if (hdop_fresh && gps_hdop_.valid) {
-      out.gps.hdop = gps_hdop_.data;
-      out.gps.hdop_source = HdopSource::TOPIC;
-      out.gps.hdop_ok = (out.gps.hdop <= cfg_.max_hdop);
-    } else if (fix_fresh && gps_fix_.data.cov_hdop_ok) {
-      out.gps.hdop = gps_fix_.data.cov_hdop;
-      out.gps.hdop_source = HdopSource::COVARIANCE;
-      out.gps.hdop_ok = (out.gps.hdop <= cfg_.max_hdop);
-    }
-    out.gps.valid = out.gps.fix_ok && out.gps.hdop_ok;
-
+    bool fix_fresh = false, hdop_fresh = false;
+    out.gps = evaluateGps(now_ns, fix_fresh, hdop_fresh);
     const bool imu_fresh = imu_.applyIfFresh(now_ns, imu_timeout_ns_, out.imu);
     const bool heading_fresh = heading_.applyIfFresh(now_ns, imu_timeout_ns_, out.direct_heading);
-    const bool ekf_fresh = ekf_.applyIfFresh(now_ns, ekf_timeout_ns_, out.ekf);
     const bool odom_fresh = odom_.applyIfFresh(now_ns, odom_timeout_ns_, out.odom);
 
-    // Heading priority: EKF > HEADING > IMU > NONE (wheel odom drifts, excluded).
-    if (out.ekf.valid) {
-      out.fused_heading_rad = out.ekf.heading_rad;
-      out.fused_heading_deg = out.ekf.heading_deg;
-      out.heading_source = HeadingSource::EKF;
-    } else if (out.direct_heading.valid) {
-      out.fused_heading_rad = out.direct_heading.rad;
-      out.fused_heading_deg = out.direct_heading.deg;
-      out.heading_source = HeadingSource::HEADING;
-    } else if (out.imu.valid) {
-      out.fused_heading_rad = out.imu.heading_rad;
-      out.fused_heading_deg = out.imu.heading_deg;
-      out.heading_source = HeadingSource::IMU;
-    }
+    const bool ekf_fresh = cfg_.use_internal_ekf ?
+      stepInternalEkf(now_ns, odom_fresh, imu_fresh, heading_fresh, out) :
+      stepExternalEkf(now_ns, out);
+    selectFusedHeading(out);
 
     const bool any_fresh =
       fix_fresh || hdop_fresh || imu_fresh || heading_fresh || ekf_fresh || odom_fresh;
     const bool heading_ok = out.imu.valid || out.direct_heading.valid;
+    const bool gps_ok = out.gps.valid && (!cfg_.use_internal_ekf || out.gps.fused);
     out.system_status = !any_fresh ? SystemHealth::NO_DATA :
-      (out.gps.valid && heading_ok && out.ekf.valid) ? SystemHealth::OK : SystemHealth::DEGRADED;
+      (gps_ok && heading_ok && out.ekf.valid) ? SystemHealth::OK : SystemHealth::DEGRADED;
     return out;
   }
 
+  bool datumReady() const noexcept {return datum_ready_;}
+  double datumLat() const noexcept {return datum_lat_deg_;}
+  double datumLon() const noexcept {return datum_lon_deg_;}
+
 private:
+  static constexpr double kMinMeasVar = 1e-4, kImuClusterTolRad = 0.25;
+  static constexpr double kMinGpsClusterTolM = 5.0, kGpsClusterSigmaMult = 3.0;
+
   struct GpsFixSample
   {
-    double lat = 0.0, lon = 0.0, cov_hdop = -1.0;
+    double lat_deg = 0.0, lon_deg = 0.0, cov_hdop = -1.0, cov_e_m2 = 0.0, cov_n_m2 = 0.0;
     bool cov_hdop_ok = false;
   };
 
@@ -297,11 +329,11 @@ private:
     int64_t last_ns = 0;
     T data{};
 
-    void store(const T & value, bool ok, int64_t now_ns)
+    void store(const T & v, bool ok, int64_t t) noexcept
     {
-      has = true; valid = ok; last_ns = now_ns; data = value;
+      has = true; valid = ok; last_ns = t; data = v;
     }
-    void invalidate(int64_t now_ns) {store(T{}, false, now_ns);}
+    void invalidate(int64_t t) noexcept {store(T{}, false, t);}
     bool isFresh(int64_t now_ns, int64_t timeout_ns) const noexcept
     {
       const int64_t age = now_ns - last_ns;
@@ -315,9 +347,245 @@ private:
     }
   };
 
-  static int64_t secToNs(double sec) noexcept
+  template<typename Fn>
+  void forBothEkfs(Fn && fn) noexcept {fn(ekf_odom_); fn(ekf_map_);}
+
+  // REP-145: <0 disables axis, 0 uses fallback default, >0 uses measured variance with floor.
+  static bool resolveVar(double measured, double fallback, double & out_var) noexcept
   {
-    return static_cast<int64_t>(std::llround(sec * 1e9));
+    if (!std::isfinite(measured) || measured < 0.0) {return false;}
+    out_var = (measured == 0.0) ? fallback : std::max(kMinMeasVar, measured);
+    return true;
+  }
+
+  void updateBothScalar(size_t idx, double z, double measured_var, double fallback_var) noexcept
+  {
+    double r = 0.0;
+    if (!resolveVar(measured_var, fallback_var, r)) {return;}
+    forBothEkfs([&](Ekf2D & e) {e.updateScalar(idx, z, r);});
+    ekf_active_ = true;
+  }
+
+  static void selectFusedHeading(WorldState & out) noexcept
+  {
+    // Priority: EKF > direct heading > IMU (raw wheel odom drifts, excluded).
+    if (out.ekf.valid) {
+      out.fused_heading_rad = out.ekf.heading_rad;
+      out.fused_heading_deg = out.ekf.heading_deg;
+      out.heading_source = HeadingSource::EKF;
+    } else if (out.direct_heading.valid) {
+      out.fused_heading_rad = out.direct_heading.rad;
+      out.fused_heading_deg = out.direct_heading.deg;
+      out.heading_source = HeadingSource::HEADING;
+    } else if (out.imu.valid) {
+      out.fused_heading_rad = out.imu.heading_rad;
+      out.fused_heading_deg = out.imu.heading_deg;
+      out.heading_source = HeadingSource::IMU;
+    }
+  }
+
+  GpsState evaluateGps(int64_t now_ns, bool & fix_fresh, bool & hdop_fresh) const noexcept
+  {
+    GpsState gps;
+    fix_fresh = gps_fix_.isFresh(now_ns, gps_timeout_ns_);
+    hdop_fresh = gps_hdop_.isFresh(now_ns, gps_timeout_ns_);
+    gps.fix_ok = fix_fresh && gps_fix_.valid;
+    if (gps.fix_ok) {gps.lat = gps_fix_.data.lat_deg; gps.lon = gps_fix_.data.lon_deg;}
+
+    const double min_var = cfg_.gps_min_std_m * cfg_.gps_min_std_m;
+    if (hdop_fresh && gps_hdop_.valid) {
+      gps.hdop = gps_hdop_.data;
+      gps.hdop_source = HdopSource::TOPIC;
+      gps.hdop_ok = (gps.hdop > 0.0 && gps.hdop <= cfg_.max_hdop);
+      if (gps.hdop_ok) {
+        gps.sigma_m = std::max(cfg_.gps_min_std_m, gps.hdop * cfg_.gps_hdop_scale_m);
+        gps.var_x = gps.var_y = gps.sigma_m * gps.sigma_m;
+      }
+    } else if (fix_fresh && gps_fix_.data.cov_hdop_ok) {
+      gps.hdop = gps_fix_.data.cov_hdop;
+      gps.hdop_source = HdopSource::COVARIANCE;
+      gps.hdop_ok = (gps.hdop > 0.0 && gps.hdop <= cfg_.max_hdop);
+      if (gps.hdop_ok) {
+        gps.var_x = std::max(min_var, gps_fix_.data.cov_e_m2);
+        gps.var_y = std::max(min_var, gps_fix_.data.cov_n_m2);
+        gps.sigma_m = std::sqrt(0.5 * (gps.var_x + gps.var_y));
+      }
+    }
+    gps.valid = gps.fix_ok && gps.hdop_ok;
+    return gps;
+  }
+
+  bool stepInternalEkf(
+    int64_t now_ns, bool odom_fresh, bool imu_fresh, bool heading_fresh, WorldState & out) noexcept
+  {
+    const bool motion_fresh = (odom_fresh && out.odom.valid) ||
+      (imu_fresh && out.imu.valid) || (heading_fresh && out.direct_heading.valid);
+    if (!odom_fresh || !out.odom.valid) {
+      forBothEkfs([](Ekf2D & e) {e.zeroLinearVelocity();});
+      if (!imu_fresh || !out.imu.valid) {forBothEkfs([](Ekf2D & e) {e.zeroAngularVelocity();});}
+    } else if (ekf_active_ && has_ekf_stamp_ && now_ns > last_ekf_ns_) {
+      const double dt = static_cast<double>(now_ns - last_ekf_ns_) * kSecPerNs;
+      if (dt > 0.0 && dt <= cfg_.odom_timeout_sec) {
+        forBothEkfs([dt](Ekf2D & e) {e.predict(dt);});
+        last_ekf_ns_ = now_ns;
+      }
+    }
+
+    if (out.gps.valid && gps_pending_) {
+      gps_pending_ = false;
+      processValidGps(out.gps, gps_fix_.last_ns);
+      out.gps_updated = out.gps.fused;
+    } else if (out.gps.valid && datum_ready_) {
+      populateGpsEnu(out.gps);
+      const int64_t age = now_ns - last_gps_fused_ns_;
+      out.gps.fused = has_gps_fused_ && last_gps_accepted_ && age >= 0 && age <= gps_timeout_ns_;
+    }
+    out.gps.datum_ready = datum_ready_;
+
+    const bool ekf_fresh = ekf_active_ && (motion_fresh || (out.gps.valid && out.gps.fused));
+    if (ekf_fresh) {
+      const double yaw = ekf_map_.yaw();
+      const double cx = ekf_map_.cov(Ekf2D::X, Ekf2D::X), cy = ekf_map_.cov(Ekf2D::Y, Ekf2D::Y);
+      out.ekf = {
+        true, cleanZero(ekf_map_.x()), cleanZero(ekf_map_.y()), yaw, radToDeg360(yaw),
+        cleanZero(ekf_map_.v()), 0.0, cleanZero(ekf_map_.w()), cleanZero(cx), cleanZero(cy),
+        cleanZero(cx + cy), cleanZero(ekf_map_.cov(Ekf2D::YAW, Ekf2D::YAW)),
+        cleanZero(ekf_map_.cov(Ekf2D::V, Ekf2D::V)), cleanZero(ekf_map_.cov(Ekf2D::W, Ekf2D::W))
+      };
+      out.odom_filtered_pose = ekf_odom_.pose();
+      out.map_to_odom = composeMapToOdom(ekf_map_.pose(), ekf_odom_.pose());
+      out.localization_mode = (out.gps.valid && out.gps.fused) ?
+        LocalizationMode::GLOBAL_EKF : LocalizationMode::LOCAL_EKF;
+    }
+    return ekf_fresh;
+  }
+
+  bool stepExternalEkf(int64_t now_ns, WorldState & out) noexcept
+  {
+    const bool ekf_fresh = ekf_.applyIfFresh(now_ns, ekf_timeout_ns_, out.ekf);
+    if (out.gps.valid && gps_pending_) {
+      gps_pending_ = false;
+      if (!datum_ready_) {
+        anchorDatum(
+          out.gps.lat, out.gps.lon, out.ekf.valid ? out.ekf.x : 0.0,
+          out.ekf.valid ? out.ekf.y : 0.0);
+      }
+      populateGpsEnu(out.gps);
+      out.gps.fused = out.gps_updated = true;
+    } else if (out.gps.valid && datum_ready_) {
+      populateGpsEnu(out.gps);
+    }
+    out.gps.datum_ready = datum_ready_;
+    if (out.ekf.valid) {
+      out.localization_mode =
+        out.gps.valid ? LocalizationMode::GLOBAL_EKF : LocalizationMode::LOCAL_EKF;
+    }
+    return ekf_fresh;
+  }
+
+  bool advanceEkf(int64_t stamp_ns, int64_t max_lag_ns) noexcept
+  {
+    if (!has_ekf_stamp_) {has_ekf_stamp_ = true; last_ekf_ns_ = stamp_ns; return true;}
+    const int64_t diff_ns = stamp_ns - last_ekf_ns_;
+    if (diff_ns < -max_lag_ns) {return false;}
+    if (diff_ns <= 0) {return true;}  // simultaneous or slight sensor latency
+    const double dt = static_cast<double>(diff_ns) * kSecPerNs;
+    if (dt > cfg_.ekf_cfg.max_dt_sec) {
+      forBothEkfs([](Ekf2D & e) {e.zeroVelocity();});  // avoid runaway across gaps
+    } else {
+      forBothEkfs([dt](Ekf2D & e) {e.predict(dt);});
+    }
+    last_ekf_ns_ = stamp_ns;
+    return true;
+  }
+
+  void fuseYawWithGate(double yaw_rad, double r_yaw) noexcept
+  {
+    if (!imu_yaw_initialized_) {
+      forBothEkfs([&](Ekf2D & e) {e.setYaw(yaw_rad, r_yaw);});
+      imu_yaw_initialized_ = true;
+      imu_yaw_rejects_ = 0;
+      return;
+    }
+    if (std::abs(wrapPi(yaw_rad - ekf_odom_.yaw())) <= cfg_.imu_yaw_gate_rad) {
+      forBothEkfs([&](Ekf2D & e) {e.updateScalar(Ekf2D::YAW, yaw_rad, r_yaw, true);});
+      imu_yaw_rejects_ = 0;
+      return;
+    }
+    // Reject transient magnetic spikes; smoothly adopt sustained shifts (North lock).
+    const bool clustered = imu_yaw_rejects_ > 0 &&
+      std::abs(wrapPi(yaw_rad - last_rej_yaw_rad_)) < kImuClusterTolRad;
+    imu_yaw_rejects_ = clustered ? (imu_yaw_rejects_ + 1) : 1;
+    last_rej_yaw_rad_ = yaw_rad;
+    if (imu_yaw_rejects_ >= cfg_.imu_resync_rejects) {
+      forBothEkfs([&](Ekf2D & e) {e.updateScalar(Ekf2D::YAW, yaw_rad, r_yaw, true);});
+    }
+  }
+
+  void anchorDatum(double lat_deg, double lon_deg, double cur_x_m, double cur_y_m) noexcept
+  {
+    datum_ready_ = true;
+    datum_lat_deg_ = lat_deg;
+    datum_lon_deg_ = lon_deg;
+    origin_x_m_ = cur_x_m;
+    origin_y_m_ = cur_y_m;
+  }
+
+  void populateGpsEnu(GpsState & gps) const noexcept
+  {
+    double e_m = 0.0, n_m = 0.0;
+    latLonToEnu(gps.lat, gps.lon, datum_lat_deg_, datum_lon_deg_, e_m, n_m);
+    gps.x = cleanZero(origin_x_m_ + e_m);
+    gps.y = cleanZero(origin_y_m_ + n_m);
+  }
+
+  void markGpsFused(GpsState & gps, int64_t stamp_ns) noexcept
+  {
+    gps.fused = has_gps_fused_ = last_gps_accepted_ = ekf_active_ = true;
+    gps_rejects_ = 0;
+    last_gps_fused_ns_ = stamp_ns;
+  }
+
+  void processValidGps(GpsState & gps, int64_t stamp_ns) noexcept
+  {
+    last_gps_accepted_ = false;
+    if (!advanceEkf(stamp_ns, gps_timeout_ns_)) {return;}
+
+    if (!datum_ready_) {
+      // Zero-jump auto-datum: align first valid GPS fix to current map pose.
+      anchorDatum(gps.lat, gps.lon, ekf_map_.x(), ekf_map_.y());
+      gps_initialized_ = true;
+      populateGpsEnu(gps);
+      if (ekf_map_.updatePosition2D(gps.x, gps.y, gps.var_x, gps.var_y)) {
+        markGpsFused(gps, stamp_ns);
+      }
+      return;
+    }
+
+    populateGpsEnu(gps);
+    if (!gps_initialized_) {
+      // Fixed-datum mode: snap map pose on first fix while odom stays smooth.
+      gps_initialized_ = true;
+      ekf_map_.setPosition(gps.x, gps.y, gps.var_x, gps.var_y);
+      markGpsFused(gps, stamp_ns);
+      return;
+    }
+    if (ekf_map_.updatePosition2D(gps.x, gps.y, gps.var_x, gps.var_y, cfg_.gps_mahalanobis_gate)) {
+      markGpsFused(gps, stamp_ns);
+      return;
+    }
+
+    // Track consistent gated fixes for blackout recovery while blocking random multipath spikes.
+    const double dx = gps.x - last_rej_gps_x_m_, dy = gps.y - last_rej_gps_y_m_;
+    const double tol = std::max(kMinGpsClusterTolM, kGpsClusterSigmaMult * gps.sigma_m);
+    const bool clustered = gps_rejects_ > 0 && (dx * dx + dy * dy) <= (tol * tol);
+    gps_rejects_ = clustered ? (gps_rejects_ + 1) : 1;
+    last_rej_gps_x_m_ = gps.x;
+    last_rej_gps_y_m_ = gps.y;
+    if (gps_rejects_ >= cfg_.gps_resync_rejects) {
+      ekf_map_.setPosition(gps.x, gps.y, gps.var_x, gps.var_y);
+      markGpsFused(gps, stamp_ns);
+    }
   }
 
   IntegratorConfig cfg_;
@@ -328,6 +596,19 @@ private:
   TimedSample<HeadingState> heading_;
   TimedSample<EkfState> ekf_;
   TimedSample<OdomState> odom_;
+
+  Ekf2D ekf_odom_, ekf_map_;
+  bool ekf_active_ = false, has_ekf_stamp_ = false, imu_yaw_initialized_ = false;
+  int64_t last_ekf_ns_ = 0;
+  int imu_yaw_rejects_ = 0;
+  double last_rej_yaw_rad_ = 0.0;
+
+  bool datum_ready_ = false, gps_initialized_ = false, gps_pending_ = false;
+  bool has_gps_fused_ = false, last_gps_accepted_ = false;
+  double datum_lat_deg_ = 0.0, datum_lon_deg_ = 0.0, origin_x_m_ = 0.0, origin_y_m_ = 0.0;
+  int64_t last_gps_fused_ns_ = 0;
+  int gps_rejects_ = 0;
+  double last_rej_gps_x_m_ = 0.0, last_rej_gps_y_m_ = 0.0;
 };
 
 }  // namespace patrol_bridge
