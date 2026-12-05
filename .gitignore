@@ -7,7 +7,10 @@ log/
 firmware/Patrol/
 firmware/**/Debug/
 firmware/**/Release/
+firmware/**/*.launch
+firmware/**/st-link_gdbserver_log.txt
 **/.metadata/
+**/RemoteSystemsTempFiles/
 *.o
 *.d
 *.su
@@ -18,10 +21,15 @@ firmware/**/Release/
 *.map
 *.list
 
+# VS Code: ignore personal/generated files, keep portable team configs
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/tasks.json
+
 # Python, editor, IDE & OS artifacts
 __pycache__/
 *.py[cod]
-.vscode/
 .idea/
 compile_commands.json
 *.zip

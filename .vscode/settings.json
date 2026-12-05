@@ -1,0 +1,33 @@
+{
+  "C_Cpp.default.compileCommands": "${workspaceFolder}/build/compile_commands.json",
+  "C_Cpp.default.cppStandard": "c++17",
+  "C_Cpp.files.exclude": {
+    "**/build/**": true,
+    "**/install/**": true,
+    "**/log/**": true,
+    "**/firmware/PatrolSTM/Debug/**": true,
+    "**/firmware/PatrolSTM/Release/**": true,
+    "**/firmware/PatrolSTM/Drivers/**": true,
+    "**/firmware/PatrolSTM/Middlewares/**": true
+  },
+  "cmake.configureOnOpen": false,
+  "files.watcherExclude": {
+    "**/build/**": true,
+    "**/install/**": true,
+    "**/log/**": true,
+    "**/firmware/**/.metadata/**": true,
+    "**/firmware/PatrolSTM/Debug/**": true,
+    "**/firmware/PatrolSTM/Release/**": true,
+    "**/firmware/PatrolSTM/Drivers/**": true,
+    "**/firmware/PatrolSTM/Middlewares/**": true
+  },
+  "search.exclude": {
+    "**/build/**": true,
+    "**/install/**": true,
+    "**/log/**": true,
+    "**/firmware/PatrolSTM/Debug/**": true,
+    "**/firmware/PatrolSTM/Release/**": true,
+    "**/firmware/PatrolSTM/Drivers/**": true,
+    "**/firmware/PatrolSTM/Middlewares/**": true
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "colcon: build",
+      "type": "shell",
+      "command": "bash",
+      "args": [
+        "-lc",
+        "set -e; if [ -n \"${ROS_DISTRO:-}\" ] && [ -f \"/opt/ros/${ROS_DISTRO}/setup.bash\" ]; then source \"/opt/ros/${ROS_DISTRO}/setup.bash\"; elif [ -f /opt/ros/jazzy/setup.bash ]; then source /opt/ros/jazzy/setup.bash; elif [ -f /opt/ros/humble/setup.bash ]; then source /opt/ros/humble/setup.bash; fi; colcon build --symlink-install --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "colcon: clean build",
+      "type": "shell",
+      "command": "bash",
+      "args": [
+        "-lc",
+        "set -e; rm -rf build install log; if [ -n \"${ROS_DISTRO:-}\" ] && [ -f \"/opt/ros/${ROS_DISTRO}/setup.bash\" ]; then source \"/opt/ros/${ROS_DISTRO}/setup.bash\"; elif [ -f /opt/ros/jazzy/setup.bash ]; then source /opt/ros/jazzy/setup.bash; elif [ -f /opt/ros/humble/setup.bash ]; then source /opt/ros/humble/setup.bash; fi; colcon build --symlink-install --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "build",
+      "problemMatcher": [
+        "$gcc"
+      ]
+    }
+  ]
+}
