@@ -15,41 +15,34 @@ find_package(std_srvs REQUIRED)
 find_package(tf2_ros REQUIRED)
 
 add_executable(patrol_bridge_node src/patrol_bridge_node.cpp)
-target_include_directories(patrol_bridge_node PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
-target_compile_features(patrol_bridge_node PUBLIC cxx_std_17)
-ament_target_dependencies(
-  patrol_bridge_node
-  rclcpp
-  geometry_msgs
-  sensor_msgs
-  nav_msgs
-  std_msgs
-  std_srvs
-  tf2_ros
-)
-
 add_executable(patrol_integrator_node src/patrol_integrator_node.cpp)
-target_include_directories(patrol_integrator_node PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
-target_compile_features(patrol_integrator_node PUBLIC cxx_std_17)
-ament_target_dependencies(
-  patrol_integrator_node
-  rclcpp
-  sensor_msgs
-  nav_msgs
-  std_msgs
-)
+
+foreach(target patrol_bridge_node patrol_integrator_node)
+  target_include_directories(${target} PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
+  target_compile_features(${target} PUBLIC cxx_std_17)
+endforeach()
+
+ament_target_dependencies(patrol_bridge_node
+  rclcpp geometry_msgs sensor_msgs nav_msgs std_msgs std_srvs tf2_ros)
+ament_target_dependencies(patrol_integrator_node
+  rclcpp geometry_msgs sensor_msgs nav_msgs std_msgs tf2_ros)
 
 install(TARGETS patrol_bridge_node patrol_integrator_node
   DESTINATION lib/${PROJECT_NAME})
-
-install(DIRECTORY launch
-  DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest QUIET)
+  if(ament_cmake_gtest_FOUND)
+    ament_add_gtest(test_integrator test/test_integrator.cpp)
+    if(TARGET test_integrator)
+      target_include_directories(test_integrator PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+      target_compile_features(test_integrator PUBLIC cxx_std_17)
+    endif()
+  endif()
   find_package(ament_lint_auto QUIET)
   if(ament_lint_auto_FOUND)
     set(ament_cmake_copyright_FOUND TRUE)
