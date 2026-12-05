@@ -18,13 +18,19 @@ firmware/**/Release/
 *.map
 *.list
 
-# Archives, editor & OS temporary files
+# Python, editor, IDE & OS artifacts
+__pycache__/
+*.py[cod]
+.vscode/
+.idea/
+compile_commands.json
 *.zip
 *.tar.gz
 *.swp
 *.swo
 *~
 .DS_Store
+Thumbs.db
 
 # Environment & credentials
 .env

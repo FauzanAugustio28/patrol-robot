@@ -1,0 +1,15 @@
+# Vendored third-party & ST vendor libraries (exclude from GitHub language stats)
+firmware/PatrolSTM/Drivers/** linguist-vendored
+firmware/PatrolSTM/Middlewares/** linguist-vendored
+
+# STM32CubeMX generated startup, linker, and HAL glue files
+firmware/PatrolSTM/Core/Startup/** linguist-generated=true
+firmware/PatrolSTM/Core/Inc/stm32f4xx_hal_conf.h linguist-generated=true
+firmware/PatrolSTM/Core/Inc/stm32f4xx_it.h linguist-generated=true
+firmware/PatrolSTM/Core/Src/stm32f4xx_hal_msp.c linguist-generated=true
+firmware/PatrolSTM/Core/Src/stm32f4xx_it.c linguist-generated=true
+firmware/PatrolSTM/Core/Src/syscalls.c linguist-generated=true
+firmware/PatrolSTM/Core/Src/sysmem.c linguist-generated=true
+firmware/PatrolSTM/Core/Src/system_stm32f4xx.c linguist-generated=true
+firmware/PatrolSTM/STM32F407VGTX_FLASH.ld linguist-generated=true
+firmware/PatrolSTM/Patrol.ioc linguist-generated=true
