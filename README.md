@@ -34,9 +34,10 @@ Workspace ROS 2 (C++17) dan firmware STM32F407VGTX (`PatrolSTM`) untuk robot pat
 | Pub (`integrator`) | `/odometry/filtered` + TF `map -> odom -> base_link` | `nav_msgs/msg/Odometry` | Estimasi Dual 2D EKF (`LOCAL_EKF` IMU+Encoder; otomatis `GLOBAL_EKF` saat GPS valid) |
 | Pub (`integrator`) | `/odometry/gps`, `/integrator/state`, `/integrator/heading_deg` | `Odometry`, `String` (JSON), `Float64` | Posisi ENU GPS (saat fix valid), status kesehatan & mode lokalisasi, heading fusi `[0, 360)` |
 | Sub opsional (`integrator`) | `/gps/fix`, `/gps/hdop`, `/gps/satellites`, `/robot/heading` | `NavSatFix`, `Float32`, `Int32`, `Float64` | Plug-and-play GPS non-RTK (aman bila belum tersedia, tanpa error/spam log) |
+| Pub opsional (`gps_driver`) | `/gps/fix`, `/gps/hdop`, `/gps/satellites` | `NavSatFix`, `Float32`, `Int32` | Driver serial GPS non-RTK NMEA/UBX (`use_gps_driver:=true`, default `false`) |
 | Standby (`perception`) | `/perception/detections_json`, `/perception/debug_image` | `String` (JSON), `Image` (*lazy*) | Deteksi objek YOLOv11s C++17 (*on-demand* via `perception_standby.launch.py`, tidak aktif otomatis) |
 
-**Argumen `patrol.launch.py`:** `stm_ip:=192.168.0.50`, `manual_dev:=auto` (atau `/dev/input/js0`), `manual_x:=0`, `manual_y:=1`, `btn_manual:=5`, `btn_auto:=7`, `deadzone:=0.12`, `invert_x:=true`, `invert_y:=true`, `wheel_radius:=0.05`, `track_width:=0.30`, `rpm_target:=100.0`, `use_integrator:=true`, `imu_yaw_offset_deg:=0.0`, `max_hdop:=5.0`.
+**Argumen `patrol.launch.py`:** `stm_ip:=192.168.0.50`, `manual_dev:=auto` (atau `/dev/input/js0`), `manual_x:=0`, `manual_y:=1`, `btn_manual:=5`, `btn_auto:=7`, `deadzone:=0.12`, `invert_x:=true`, `invert_y:=true`, `wheel_radius:=0.05`, `track_width:=0.30`, `rpm_target:=100.0`, `use_integrator:=true`, `imu_yaw_offset_deg:=0.0`, `max_hdop:=5.0`, `use_gps_driver:=false`, `gps_port:=/dev/ttyACM0`, `gps_baudrate:=9600`, `gps_min_satellites:=6`.
 
 ---
 
@@ -63,6 +64,7 @@ flowchart LR
   - **Multi-Fix Datum Averaging:** Auto-datum mengumpulkan `datum_avg_samples` (default `8`) *fix* awal yang lolos filter kualitas `datum_max_hdop` (default `3.0`) dan `datum_min_satellites` (default `6`, dari `/gps/satellites` bila tersedia; wajib bila `datum_require_satellites=true`), lalu merata-ratakan `lat`, `lon`, `alt` sebelum mengunci origin ENU tanpa lonjakan. Jika waktu tunggu melebihi `datum_avg_timeout_sec` (default `15.0` s), integrator otomatis memakai *fallback* rata-rata dari sampel valid yang sudah terkumpul dan mencatat peringatan pada log.
   - **Adaptive GPS Covariance Inflation:** Saat residual inovasi Mahalanobis 2-DOF $d^2$ melampaui referensi `gps_adaptive_d2_ref` (default `2.0`) namun masih di bawah *hard gate*, variansi GPS diinflasikan secara adaptif dan dibatasi pada rentang `[gps_adaptive_scale_min, gps_adaptive_scale_max]` (default `[1.0, 25.0]`, slope `gps_adaptive_gain=1.0`) agar *multipath* semi-urban tidak menarik pose EKF secara agresif.
   - **Fusi Heading GPS COG (Koreksi Bias Magnetometer BNO08x):** Course-Over-Ground (`atan2(dy, dx)` ENU) hanya difusikan saat robot melaju lurus ke depan (`vx > cog_min_vx_mps=0.6`, `|wz| < cog_max_wz_rad_s=0.1`), kondisi *fix* baik (`hdop <= cog_max_hdop=2.5`, satelit `>= cog_min_satellites=6`), dan perpindahan `>= cog_min_disp_m=1.5` m. COG tidak pernah dipakai saat diam/mundur/berputar; estimator *low-pass* (`cog_bias_alpha=0.2`, batas `cog_max_bias_rad=0.52`) secara bertahap mengoreksi bias *hard/soft-iron* magnetometer BNO08x dan mempertahankannya saat robot melambat atau berhenti.
+  - **Driver Serial GPS Non-RTK Bawaan (`patrol_gps_driver_node`):** Parser C++17 murni tanpa dependensi eksternal untuk **NMEA-0183 (`GGA`/`GSA`)** dan **u-blox `UBX-NAV-PVT`** lewat POSIX `termios` (auto-reconnect). Membuang kalimat dengan *checksum* rusak, terpotong, `fix_quality < min_fix_quality` (default `1`), `satellites < min_satellites` (default `6`), atau `hdop > max_hdop` (default `5.0`). Diaktifkan opsional via `ros2 launch patrol_bridge patrol.launch.py use_gps_driver:=true gps_port:=/dev/ttyACM0 gps_baudrate:=9600` (default `false` sehingga tidak mengganggu alur GPS eksternal yang sudah ada). Seluruh ambang (`port`, `baudrate`, `frame_id`, `min_fix_quality`, `min_satellites`, `max_hdop`, `hdop_scale_m`, `min_std_m`, `reconnect_sec`) berupa parameter ROS 2 yang dapat ditimpa dari YAML.
 
 ---
 
@@ -82,7 +84,7 @@ patrol_ws/
 │   ├── run_docker.sh                    # Build & jalankan container (host net, /dev/input, /dev/video*, bridge GPU)
 │   └── setup_stm32_net.sh               # Set IP statis 192.168.0.28/24 (never-default yes)
 ├── src/
-│   ├── patrol_bridge/                   # Node bridge UDP <-> ROS 2, Dual 2D EKF integrator, unit test, & launch
+│   ├── patrol_bridge/                   # Bridge UDP <-> ROS 2, Dual 2D EKF integrator, driver GPS NMEA/UBX, unit test, & launch
 │   ├── patrol_perception/               # Package standby deteksi objek YOLOv11s C++17 (TRT / ORT / OpenCV DNN)
 │   │   ├── CMakeLists.txt
 │   │   ├── package.xml

@@ -16,8 +16,9 @@ find_package(tf2_ros REQUIRED)
 
 add_executable(patrol_bridge_node src/patrol_bridge_node.cpp)
 add_executable(patrol_integrator_node src/patrol_integrator_node.cpp)
+add_executable(patrol_gps_driver_node src/patrol_gps_driver_node.cpp)
 
-foreach(target patrol_bridge_node patrol_integrator_node)
+foreach(target patrol_bridge_node patrol_integrator_node patrol_gps_driver_node)
   target_include_directories(${target} PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
@@ -28,8 +29,10 @@ ament_target_dependencies(patrol_bridge_node
   rclcpp geometry_msgs sensor_msgs nav_msgs std_msgs std_srvs tf2_ros)
 ament_target_dependencies(patrol_integrator_node
   rclcpp geometry_msgs sensor_msgs nav_msgs std_msgs tf2_ros)
+ament_target_dependencies(patrol_gps_driver_node
+  rclcpp sensor_msgs std_msgs)
 
-install(TARGETS patrol_bridge_node patrol_integrator_node
+install(TARGETS patrol_bridge_node patrol_integrator_node patrol_gps_driver_node
   DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 
@@ -41,6 +44,12 @@ if(BUILD_TESTING)
       target_include_directories(test_integrator PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
       target_compile_features(test_integrator PUBLIC cxx_std_17)
+    endif()
+    ament_add_gtest(test_gps_parser test/test_gps_parser.cpp)
+    if(TARGET test_gps_parser)
+      target_include_directories(test_gps_parser PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+      target_compile_features(test_gps_parser PUBLIC cxx_std_17)
     endif()
   endif()
   find_package(ament_lint_auto QUIET)

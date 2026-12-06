@@ -33,8 +33,8 @@ if [ -n "${RMW_IMPLEMENTATION:-}" ]; then
   DOCKER_ARGS+=(-e "RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION")
 fi
 
-# Optional V4L2 camera passthrough (USB webcam / ZED UVC) when attached
-for dev in /dev/video*; do
+# Optional V4L2 camera & USB-serial GPS passthrough when attached
+for dev in /dev/video* /dev/ttyACM* /dev/ttyUSB*; do
   if [ -c "$dev" ]; then
     DOCKER_ARGS+=(--device "$dev:$dev")
   fi

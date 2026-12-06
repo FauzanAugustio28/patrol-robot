@@ -29,6 +29,10 @@ def generate_launch_description():
         arg('use_integrator', 'true', 'Jalankan patrol_integrator_node + EKF internal'),
         arg('imu_yaw_offset_deg', '0.0', 'Offset kalibrasi heading / deklinasi magnetik (deg)'),
         arg('max_hdop', '5.0', 'Ambang maksimum HDOP agar data GPS diterima EKF'),
+        arg('use_gps_driver', 'false', 'Aktifkan driver serial GPS non-RTK NMEA/UBX bawaan'),
+        arg('gps_port', '/dev/ttyACM0', 'Port serial GPS (/dev/ttyACM0 atau /dev/ttyUSB0)'),
+        arg('gps_baudrate', '9600', 'Baudrate serial GPS (9600, 38400, 115200, dst.)'),
+        arg('gps_min_satellites', '6', 'Minimum satelit agar fix GPS diterbitkan'),
     ]
 
     kinematics = {
@@ -88,4 +92,18 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('use_integrator')),
     )
 
-    return LaunchDescription([*args, bridge_node, teleop_node, integrator_node])
+    gps_driver_node = Node(
+        package='patrol_bridge',
+        executable='patrol_gps_driver_node',
+        name='patrol_gps_driver',
+        output='screen',
+        parameters=[{
+            'port': LaunchConfiguration('gps_port'),
+            'baudrate': param('gps_baudrate', int),
+            'min_satellites': param('gps_min_satellites', int),
+            'max_hdop': param('max_hdop', float),
+        }],
+        condition=IfCondition(LaunchConfiguration('use_gps_driver')),
+    )
+
+    return LaunchDescription([*args, bridge_node, teleop_node, integrator_node, gps_driver_node])
