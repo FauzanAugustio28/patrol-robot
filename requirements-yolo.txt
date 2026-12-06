@@ -1,3 +1,6 @@
+# KHUSUS export offline satu kali model YOLOv11s (.pt -> .onnx) di virtualenv Laptop
+# (PEP 668 Ubuntu 24.04). BUKAN untuk runtime robot — runtime menggunakan package
+# ROS 2 C++17 native 'src/patrol_perception' (TensorRT / ONNX Runtime C++).
 ultralytics
 opencv-python
 numpy

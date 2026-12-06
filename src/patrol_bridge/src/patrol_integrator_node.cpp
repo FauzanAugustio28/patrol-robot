@@ -166,6 +166,7 @@ public:
     param("gps_hdop_scale_m", cfg.gps_hdop_scale_m);
     param("gps_min_std_m", cfg.gps_min_std_m);
     param("gps_mahalanobis_gate", cfg.gps_mahalanobis_gate);
+    param("gps_resync_rejects", cfg.gps_resync_rejects);
     param("use_internal_ekf", cfg.use_internal_ekf);
     param("heading_in_degrees", cfg.heading_in_degrees);
     param("publish_tf", publish_tf_);

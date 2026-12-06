@@ -6,6 +6,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     iputils-ping \
     joystick \
+    libopencv-dev \
+    ros-humble-cv-bridge \
     ros-humble-geometry-msgs \
     ros-humble-launch-ros \
     ros-humble-nav-msgs \

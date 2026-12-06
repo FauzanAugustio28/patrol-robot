@@ -109,8 +109,8 @@ struct IntegratorConfig
 {
   double gps_timeout_sec = 2.0, imu_timeout_sec = 0.5, ekf_timeout_sec = 0.5;
   double odom_timeout_sec = 0.5, max_hdop = 5.0;
-  double gps_hdop_scale_m = 1.5;       // 1-sigma per axis (m) per HDOP unit
-  double gps_min_std_m = 0.5;          // minimum GPS 1-sigma (m)
+  double gps_hdop_scale_m = 1.5;       // 1-sigma per axis (m) per HDOP unit (non-RTK)
+  double gps_min_std_m = 1.5;          // realistic non-RTK 1-sigma floor (nominal 2-5 m accuracy)
   double gps_mahalanobis_gate = 16.0;  // 2-DOF chi^2 gate (~4 sigma) for multipath rejection
   int gps_resync_rejects = 5;          // consistent gated GPS fixes before blackout resync
   double imu_yaw_gate_rad = 0.52;      // ~30 deg gate against brief magnetic spikes

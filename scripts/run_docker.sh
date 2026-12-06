@@ -33,6 +33,13 @@ if [ -n "${RMW_IMPLEMENTATION:-}" ]; then
   DOCKER_ARGS+=(-e "RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION")
 fi
 
+# Optional V4L2 camera passthrough (USB webcam / ZED UVC) when attached
+for dev in /dev/video*; do
+  if [ -c "$dev" ]; then
+    DOCKER_ARGS+=(--device "$dev:$dev")
+  fi
+done
+
 # Jetson (L4T): auto-enable NVIDIA runtime & mount isolated host CUDA/TensorRT bridge
 EXTRA_LD_PATHS=()
 if [ -f /etc/nv_tegra_release ]; then
@@ -54,6 +61,14 @@ if [ -f /etc/nv_tegra_release ]; then
       -e NVIDIA_DRIVER_CAPABILITIES=compute,utility
     )
     EXTRA_LD_PATHS+=(/usr/lib/aarch64-linux-gnu/tegra)
+  fi
+fi
+
+# Optional host ONNX Runtime C++ prebuilt mount (useful for Laptop Docker testing)
+if [ -d /opt/onnxruntime ]; then
+  DOCKER_ARGS+=(-v /opt/onnxruntime:/opt/onnxruntime:ro)
+  if [ -d /opt/onnxruntime/lib ]; then
+    EXTRA_LD_PATHS+=(/opt/onnxruntime/lib)
   fi
 fi
 

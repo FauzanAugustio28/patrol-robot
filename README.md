@@ -33,13 +33,14 @@ Workspace ROS 2 (C++17) dan firmware STM32F407VGTX (`PatrolSTM`) untuk robot pat
 | Service (`bridge`) | `/patrol/set_manual`, `/patrol/set_auto` | `std_srvs/srv/Trigger` | Pindah mode robot (tombol R1=`btn 5`, R2=`btn 7` di joystick) |
 | Pub (`integrator`) | `/odometry/filtered` + TF `map -> odom -> base_link` | `nav_msgs/msg/Odometry` | Estimasi Dual 2D EKF (`LOCAL_EKF` IMU+Encoder; otomatis `GLOBAL_EKF` saat GPS valid) |
 | Pub (`integrator`) | `/odometry/gps`, `/integrator/state`, `/integrator/heading_deg` | `Odometry`, `String` (JSON), `Float64` | Posisi ENU GPS (saat fix valid), status kesehatan & mode lokalisasi, heading fusi `[0, 360)` |
-| Sub opsional (`integrator`) | `/gps/fix`, `/gps/hdop`, `/robot/heading` | `NavSatFix`, `Float32`, `Float64` | Plug-and-play GPS (aman bila belum tersedia, tanpa error/spam log) |
+| Sub opsional (`integrator`) | `/gps/fix`, `/gps/hdop`, `/robot/heading` | `NavSatFix`, `Float32`, `Float64` | Plug-and-play GPS non-RTK (aman bila belum tersedia, tanpa error/spam log) |
+| Standby (`perception`) | `/perception/detections_json`, `/perception/debug_image` | `String` (JSON), `Image` (*lazy*) | Deteksi objek YOLOv11s C++17 (*on-demand* via `perception_standby.launch.py`, tidak aktif otomatis) |
 
 **Argumen `patrol.launch.py`:** `stm_ip:=192.168.0.50`, `manual_dev:=auto` (atau `/dev/input/js0`), `manual_x:=0`, `manual_y:=1`, `btn_manual:=5`, `btn_auto:=7`, `deadzone:=0.12`, `invert_x:=true`, `invert_y:=true`, `wheel_radius:=0.05`, `track_width:=0.30`, `rpm_target:=100.0`, `use_integrator:=true`, `imu_yaw_offset_deg:=0.0`, `max_hdop:=5.0`.
 
 ---
 
-## 2. Diagram Arsitektur & Kontrak GPS Plug-and-Play
+## 2. Diagram Arsitektur & Kontrak GPS Non-RTK Plug-and-Play
 
 ```mermaid
 flowchart LR
@@ -49,14 +50,15 @@ flowchart LR
     STM -->|"UDP 5001<br/>TelemPacket (54 B)"| BRIDGE
 
     BRIDGE -->|"/imu/data, /odom<br/>TF statis base_link->imu_link"| INT["patrol_integrator_node<br/>(Dual 2D EKF: Local + Global)"]
-    GPS["GPS Firmware / Bridge<br/>(plug-and-play)"] -.->|"/gps/fix, /gps/hdop"| INT
+    GPS["GPS Non-RTK / Bridge<br/>(plug-and-play, akurasi 2-5 m)"] -.->|"/gps/fix, /gps/hdop"| INT
     INT --> OUT["/odometry/filtered, /odometry/gps<br/>TF map->odom->base_link<br/>/integrator/state, /integrator/heading_deg"]
 ```
 
 - **Dual 2D EKF (C++17 murni tanpa dependensi eksternal):** `ekf_odom` memfusi kecepatan encoder (`/odom.twist`) + gyro Z & yaw magnetometer (`/imu/data`) untuk TF `odom -> base_link` yang halus; `ekf_map` menambahkan fusi posisi GPS ENU untuk `/odometry/filtered` dan TF `map -> odom`. Tanpa GPS, `map -> odom` bernilai identitas (`LOCAL_EKF`). Saat GPS valid pertama masuk, datum ENU terkunci otomatis di pose EKF saat itu (*zero-jump*) dan berpindah ke `GLOBAL_EKF` (`OK`).
-- **Kontrak Integrasi GPS Plug-and-Play** (siap dipakai tanpa ubah kode Integrator):
+- **Kontrak Integrasi GPS Non-RTK Plug-and-Play** (siap dipakai tanpa ubah kode Integrator; disesuaikan untuk GPS non-RTK berakurasi nominal **2–5 meter** yang rentan *multipath* dan *drift* saat diam):
   - `/gps/fix` (`sensor_msgs/msg/NavSatFix`): `status.status >= 0` (`STATUS_FIX`), `latitude` & `longitude` WGS84 derajat desimal valid (bukan `NaN`/Null Island `(0,0)`), `position_covariance_type = 0` jika memakai `/gps/hdop` (atau `1`/`2` dengan variansi Timur `[0]` & Utara `[4]` dalam $\text{m}^2$ sebagai *fallback*).
-  - `/gps/hdop` (`std_msgs/msg/Float32`): `data` nilai HDOP tanpa satuan (`> 0.0` dan `<= max_hdop`, default `5.0`), otomatis dipetakan ke kovariansi EKF $\sigma = \max(0.5,\; \text{HDOP} \times 1.5)\text{ m}$.
+  - `/gps/hdop` (`std_msgs/msg/Float32`): `data` nilai HDOP tanpa satuan (`> 0.0` dan `<= max_hdop`, default `5.0`), otomatis dipetakan ke kovariansi EKF $\sigma = \max(1.5,\; \text{HDOP} \times 1.5)\text{ m}$ (`gps_min_std_m = 1.5` m sebagai batas bawah realistis non-RTK agar EKF tidak terlalu percaya pada jitter meter-level).
+  - **Proteksi *Multipath* & *Blackout*:** Menggunakan *2-DOF Mahalanobis $\chi^2$ gate* (`gps_mahalanobis_gate = 16.0`, $\approx 4\sigma$) untuk menolak lonjakan *multipath* tunggal, serta mekanisme *clustered blackout resync* (`gps_resync_rejects = 5`) agar pemulihan posisi setelah kehilangan sinyal tetap aman tanpa lonjakan acak.
 
 ---
 
@@ -64,26 +66,35 @@ flowchart LR
 
 ```text
 patrol_ws/
-├── .vscode/                  # Konfigurasi portabel VS Code (ekstensi, IntelliSense, task build)
+├── .vscode/                             # Konfigurasi portabel VS Code (ekstensi, IntelliSense, task build)
 ├── docker/
-│   └── Dockerfile            # Image minimal ros:humble-ros-base (arm64 & amd64)
+│   └── Dockerfile                       # Image minimal ros:humble-ros-base + OpenCV/cv_bridge (tanpa PyTorch)
 ├── docs/
-│   └── nomachine_setup.md    # Panduan Remote Access NoMachine (headless) & alur kerja patrol_ws
+│   └── nomachine_setup.md               # Panduan Remote Access NoMachine (headless) & alur kerja patrol_ws
 ├── models/
-│   └── .gitkeep              # Penyimpanan lokal bobot YOLOv11s (.pt / .onnx / .engine, git-ignored)
+│   └── .gitkeep                         # Penyimpanan lokal model YOLOv11s (.pt/.onnx/.engine, git-ignored)
 ├── scripts/
-│   ├── export_yolo11s.sh     # Export ONNX (Laptop) & compile/benchmark TensorRT FP16 (Jetson)
-│   ├── run_docker.sh         # Build & jalankan kontainer (host net, hotplug /dev/input, bridge GPU Jetson)
-│   ├── setup_stm32_net.sh    # Set IP statis 192.168.0.28/24 (never-default yes)
-│   └── yolo11s_detect.py     # Detektor objek standby YOLOv11s (on-demand, auto CUDA FP16 / CPU)
+│   ├── export_yolo11s.sh                # Export ONNX satu kali (Laptop) & compile/benchmark TensorRT (Jetson)
+│   ├── run_docker.sh                    # Build & jalankan container (host net, /dev/input, /dev/video*, bridge GPU)
+│   └── setup_stm32_net.sh               # Set IP statis 192.168.0.28/24 (never-default yes)
 ├── src/
-│   ├── patrol_bridge/        # Node bridge UDP <-> ROS 2, integrator, & launch file
-│   └── patrol_teleop/        # Node pembaca joystick Linux hotplug-safe -> /cmd_vel
+│   ├── patrol_bridge/                   # Node bridge UDP <-> ROS 2, Dual 2D EKF integrator, unit test, & launch
+│   ├── patrol_perception/               # Package standby deteksi objek YOLOv11s C++17 (TRT / ORT / OpenCV DNN)
+│   │   ├── CMakeLists.txt
+│   │   ├── package.xml
+│   │   ├── include/patrol_perception/
+│   │   │   └── yolo11_engine.hpp        # Antarmuka backend inferensi & deklarasi detektor
+│   │   ├── src/
+│   │   │   ├── yolo11_engine.cpp        # Letterbox, decode [1,84,8400], NMS, & backend (TRT/ORT/OpenCV DNN)
+│   │   │   └── yolo_detector_node.cpp   # Node ROS 2 standby (dual input: ROS topic & direct camera)
+│   │   └── launch/
+│   │       └── perception_standby.launch.py
+│   └── patrol_teleop/                   # Node pembaca joystick Linux hotplug-safe -> /cmd_vel
 ├── firmware/
-│   ├── COLCON_IGNORE         # Agar colcon build selalu mengabaikan folder firmware
-│   └── PatrolSTM/            # Proyek STM32CubeIDE (STM32F407VGTX + W5500)
-├── requirements-yolo.txt     # Dependensi Python minimal YOLOv11s (khusus Laptop)
-├── .gitattributes            # Tandai Drivers/ & Middlewares/ STM32 sebagai vendored
+│   ├── COLCON_IGNORE                    # Agar colcon build selalu mengabaikan folder firmware
+│   └── PatrolSTM/                       # Proyek STM32CubeIDE (STM32F407VGTX + W5500)
+├── requirements-yolo.txt                # Khusus export offline satu kali .pt -> .onnx di virtualenv Laptop
+├── .gitattributes                       # Tandai Drivers/ & Middlewares/ STM32 sebagai vendored
 └── .gitignore
 ```
 
@@ -402,7 +413,7 @@ Referensi cepat untuk pembaruan di laboratorium maupun di lapangan:
      git pull origin main
      ./scripts/run_docker.sh colcon build --symlink-install --packages-select <nama_paket>
      ```
-     *(Ganti `<nama_paket>` dengan `patrol_bridge` atau `patrol_teleop`; hilangkan `--packages-select ...` bila keduanya berubah.)*
+     *(Ganti `<nama_paket>` dengan `patrol_bridge`, `patrol_teleop`, atau `patrol_perception`; hilangkan `--packages-select ...` bila lebih dari satu paket berubah.)*
 
 3. **Update kode C++ (Offline di lapangan via USB-C `192.168.55.1`):**
    ```bash
@@ -458,94 +469,243 @@ ros2 service call /patrol/set_auto   std_srvs/srv/Trigger {}
 
 ---
 
-## 8. Object Detection (YOLOv11s)
+## 8. Object Detection (YOLOv11s — ROS 2 C++17)
 
-Object detection is designed as a **standby, on-demand module** that activates only when a camera is attached, keeping core locomotion (`patrol_bridge`, `patrol_teleop`) decoupled and the Jetson's 28 GB eMMC lean.
+Modul deteksi objek dirancang sebagai **package ROS 2 C++17 native (`src/patrol_perception`) berstatus *standby / on-demand*** — tidak pernah dijalankan otomatis oleh `patrol.launch.py`, sehingga lokomosi inti (`patrol_bridge`, `patrol_teleop`) tetap terisolasi dan ruang eMMC 28 GB di Jetson tetap lega.
 
-### Deployment Architecture
+### A. Mengapa Memilih C++17 Dibanding Python (di Jetson maupun Laptop)?
 
-| Environment | Model Format | Inference Backend | Target Latency (640×640) | Use Case |
-| :--- | :--- | :--- | :--- | :--- |
-| **Laptop / Workstation** | `yolo11s.pt` / `.onnx` | PyTorch (CUDA FP16 / CPU) via `ultralytics` | ~4–15 ms (dGPU) / ~60–120 ms (CPU) | Rapid prototyping, training, webcam / video validation |
-| **Jetson AGX Xavier** | `yolo11s_fp16.engine` | TensorRT 8.5.2 FP16 (native host libs mounted into Docker) | **8–13 ms** (`30W ALL` / `MAXN`) | Production robot perception without PyTorch overhead |
+1. **Deterministik & Bebas *GIL/GC Jitter*:** Tidak ada *Global Interpreter Lock* maupun jeda *Garbage Collector* yang dapat memicu lonjakan *latency* saat deteksi berjalan paralel bersama kontrol aktuator dan navigasi ROS 2.
+2. **Integrasi Native TensorRT 8.5.2 & Hemat eMMC 28 GB (Jetson):** API inti TensorRT dan CUDA adalah C++; dengan node C++17 native, *container* Docker Jetson tidak membutuhkan PyTorch maupun Ultralytics (~4–6 GB) sekaligus memangkas *overhead* *Python binding*.
+3. **Paritas 100% Laptop ↔ Jetson (*Single Codebase*):** Pengujian di Laptop memakai node C++17 ROS 2 yang identik dengan Jetson (algoritma *letterbox*, decoding `[1, 84, 8400]`, NMS, QoS, dan skema topik sama persis) — menghilangkan risiko bug klasik saat porting dari prototipe Python ke kode produksi C++.
+4. **Efisiensi Maksimal ("Barang Seadanya, Hasil Maksimal"):** Seluruh buffer *preprocessing* dan inferensi di-pre-alokasi (nol alokasi memori *heap* di *hot-loop*), mendukung *lazy debug rendering* (gambar anotasi hanya dirender bila ada subscriber atau GUI aktif), *rate throttling* (`max_fps`), serta siap untuk *ROS 2 Intra-Process Communication* (*zero-copy*) selaras dengan `patrol_bridge` dan `patrol_teleop`.
 
-> **Why no PyTorch inside Jetson Docker?**
-> Installing PyTorch + Ultralytics inside `patrol-ros2:humble` consumes ~4–6 GB of eMMC and adds Python runtime overhead. Instead, the Jetson host provides minimal CUDA 11.4, cuDNN 8.6, and TensorRT 8.5.2 libraries mounted read-only (`/usr/local/cuda-11.4`, `/opt/trt-lib`, `/opt/trt-include`) via `scripts/run_docker.sh`. Model weights (`*.pt`, `*.onnx`, `*.engine`) are git-ignored and stored locally under `models/`.
+#### Perbandingan Ringkas: C++17 ROS 2 vs Python
+
+| Aspek | ROS 2 C++17 (`patrol_perception`) | Skrip Python (`ultralytics`) |
+| --- | --- | --- |
+| **Determinisme & *Latency Jitter*** | Deterministik, bebas *GIL* & *GC pause* | Rentan jitter *GIL* & jeda *GC* saat beban CPU tinggi |
+| **Ukuran *Container* Jetson (eMMC 28 GB)** | Minimalis (`libopencv-dev` + `cv_bridge`, **0 GB PyTorch**) | Membengkak +4–6 GB (PyTorch + Ultralytics + wheel CUDA) |
+| **Integrasi TensorRT 8.5.2 (`trtexec`)** | Native C++ (`IRuntime`, `enqueueV2`/`enqueueV3`, *pre-allocated buffers*) | Wrapper Python tidak cocok menjalankan raw `trtexec` `.engine` |
+| **Paritas Laptop ↔ Jetson** | **100% *single codebase*** (preprocessing, decode, NMS, QoS identik) | Rawan perbedaan hasil saat migrasi prototipe ke C++ |
+| **Integrasi Ekosistem ROS 2** | Native `rclcpp`, `SensorDataQoS`, siap *zero-copy* | *Overhead* serialisasi `rclpy` & `cv_bridge` Python |
+
+#### Arsitektur Deployment (Laptop Ubuntu 24.04 vs Jetson AGX Xavier)
+
+| Lingkungan | Format Model | Backend Inferensi | Target *Latency* (640×640) | Peran & Kegunaan |
+| --- | --- | --- | --- | --- |
+| **Laptop Ubuntu 24.04 (Docker Humble / Native Jazzy)** | `models/yolo11s.onnx` | **ONNX Runtime C++** (CUDA EP → *fallback* CPU multi-thread) *(atau TensorRT 10.x bila tersedia)* | ~4–12 ms (dGPU) / ~40–90 ms (CPU) | Pengembangan, uji webcam/video, verifikasi topik & QoS |
+| **Jetson AGX Xavier (Docker `patrol-ros2:humble`)** | `models/yolo11s_fp16.engine` | **TensorRT 8.5.2 FP16** (pustaka *host* di-mount *read-only*) | **8–13 ms** (`MAXN` / `30W ALL`) | Produksi patroli real-time tanpa *overhead* PyTorch |
+| ***Fallback* Mesin Bersih (Tanpa TRT/ORT)** | `models/yolo11s.onnx` | **OpenCV DNN** (*zero-dependency fallback*) | Bergantung versi OpenCV | Menjamin `colcon build` selalu sukses di mesin baru *(Catatan: OpenCV < 4.10 tidak mendukung penuh operator `C2PSA` YOLOv11s saat runtime; gunakan ORT/TRT)* |
+
+> **Kompatibilitas Lintas Versi:** `patrol_perception` mendukung *include guard* `cv_bridge` lintas ROS 2 Humble & Jazzy, pemilihan backend otomatis di CMake (Prioritas: TensorRT → ONNX Runtime → OpenCV DNN), serta proteksi API TensorRT 8.5.2 (`enqueueV2`) dan TensorRT 10.x (`enqueueV3`). Seluruh bobot model (`*.pt`, `*.onnx`, `*.engine`, `*.cache`) otomatis diabaikan Git dan disimpan lokal di direktori `models/`.
 
 ---
 
-### Option A — Setup & Run on Laptop (Quick Test / Development)
+### B. Tahap 0 — Export Satu Kali Model `.onnx` di Laptop
 
-**1. Install minimal Python dependencies** (use a virtual environment):
+Export `.pt -> .onnx` adalah **satu-satunya tahap** yang memakai Python/Ultralytics secara *offline* di Laptop. Pada **Ubuntu 24.04**, instalasi `pip` **wajib dijalankan di dalam *virtualenv*** karena pembatasan **PEP 668** (*externally-managed-environment*).
+
 ```bash
-python3 -m venv .venv-yolo && source .venv-yolo/bin/activate
+cd ~/patrol_ws
+
+# 1. Buat & aktifkan virtualenv khusus export (cukup sekali; sudah di-gitignore)
+python3 -m venv .venv-yolo
+source .venv-yolo/bin/activate
 pip install --upgrade pip
 pip install -r requirements-yolo.txt
+
+# 2. Export satu kali yolo11s.pt -> models/yolo11s.onnx (opset=12, statis batch=1, imgsz=640, nms=False)
+./scripts/export_yolo11s.sh onnx yolo11s.pt
+
+# 3. Keluar dari virtualenv setelah export selesai
+deactivate
 ```
 
-**2. Run standby detection** (auto-selects CUDA FP16 if available, falls back to CPU):
-```bash
-# Default USB webcam (index 0)
-python3 scripts/yolo11s_detect.py --source 0
-
-# Stereolabs ZED camera via raw UVC (crops left stereo frame, no ZED SDK needed)
-python3 scripts/yolo11s_detect.py --source 0 --stereo-left
-
-# Headless mode (SSH / no display — logs detections at 1 Hz)
-python3 scripts/yolo11s_detect.py --source 0 --headless
-
-# Offline test with a video file
-python3 scripts/yolo11s_detect.py --source /path/to/sample.mp4
-```
-
-**Key CLI Options:**
-
-| Flag | Default | Description |
-| :--- | :--- | :--- |
-| `--model` | `yolo11s.pt` | Path to `.pt` or `.onnx` weights (auto-downloads `yolo11s.pt` on first run) |
-| `--source` | `0` | Camera index (`0`), `/dev/videoX`, RTSP URL, or video path |
-| `--imgsz` | `640` | Inference input size |
-| `--conf` / `--iou` | `0.45` / `0.45` | Confidence and NMS IoU thresholds |
-| `--device` | auto | Force `0` (CUDA GPU) or `cpu` |
-| `--stereo-left` | off | Crop left half of side-by-side stereo UVC streams (ZED cameras) |
-| `--headless` | auto | Disable OpenCV GUI (auto-enabled if `$DISPLAY` is unset) |
-
-Press `q` (GUI mode) or `Ctrl+C` (headless mode) to stop cleanly.
+File `models/yolo11s.onnx` yang dihasilkan memiliki bentuk output `[1, 84, 8400]` (`opset=12`) dan siap dipakai langsung oleh ONNX Runtime C++ di Laptop maupun dikompilasi ke TensorRT FP16 di Jetson AGX Xavier.
 
 ---
 
-### Option B — Setup & Compile on Jetson AGX Xavier (TensorRT 8.5.2 FP16)
+### C. Opsi A — Build & Pengujian di Laptop (Ubuntu 24.04)
 
-**Host Prerequisites (L4T R35.4.1 / JetPack 5.1.2):**
-* Minimal host runtime installed: `cuda-cudart-11-4`, `libcublas-11-4`, `libcudnn8`, `libnvinfer8`, `libnvinfer-plugin8`, `libnvinfer-dev`, `libnvinfer-bin`, `libcudla-11-4`, and `nvidia-docker2`.
-* Isolated host GPU bridge mounted automatically by `scripts/run_docker.sh` (`/usr/local/cuda-11.4`, `/opt/trt-include`, `/opt/trt-lib`).
+#### 1. Pemasangan ONNX Runtime C++ Prebuilt (Ringan, Cukup Sekali)
 
-**1. Export static ONNX on Laptop** (`opset=12` for TensorRT 8.5.2 compatibility):
+Paket OpenCV bawaan `apt` di Ubuntu 22.04 (4.5.x) dan Ubuntu 24.04 (4.6.0) belum mendukung penuh operator atensi `C2PSA` pada YOLOv11s. Pasang pustaka **ONNX Runtime C++ prebuilt** ke `/opt/onnxruntime` agar baik build native Jazzy maupun Docker Humble otomatis mendeteksinya:
+
 ```bash
-./scripts/export_yolo11s.sh onnx yolo11s.pt
-scp models/yolo11s.onnx patrol@192.168.55.1:~/patrol_ws/models/
+# Unduh rilis ONNX Runtime C++ Linux x64 (ganti versi sesuai rilis terbaru bila perlu;
+# gunakan paket 'onnxruntime-linux-x64-gpu-*.tgz' jika ingin akselerasi CUDA di Laptop)
+ORT_VER="1.20.1"
+curl -LO "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz"
+tar -xzf "onnxruntime-linux-x64-${ORT_VER}.tgz"
+sudo rm -rf /opt/onnxruntime
+sudo mv "onnxruntime-linux-x64-${ORT_VER}" /opt/onnxruntime
+rm -f "onnxruntime-linux-x64-${ORT_VER}.tgz"
 ```
 
-**2. Build TensorRT FP16 engine on Jetson host** (one-time build, ~2–5 min):
+*(Anda juga dapat menaruhnya di direktori lain lalu menetapkan variabel lingkungan `export ONNXRUNTIME_DIR=/path/ke/onnxruntime` atau argumen CMake `-DONNXRUNTIME_DIR=/path/ke/onnxruntime`.)*
+
+#### 2. Pilih Jalur Build di Laptop
+
+**Jalur A1 — Lewat Docker (`./scripts/run_docker.sh`, ROS 2 Humble Seragam dengan Jetson):**
+`scripts/run_docker.sh` otomatis me-mount `/opt/onnxruntime` (*read-only*) dan perangkat `/dev/video*` bila tersedia di *host*.
+
 ```bash
-# Lock power mode & clocks so TensorRT profiles peak kernels
+cd ~/patrol_ws
+# Rebuild image sekali jika belum menyertakan libopencv-dev & ros-humble-cv-bridge
+./scripts/run_docker.sh build
+
+# Build package patrol_perception di dalam container Humble
+./scripts/run_docker.sh colcon build --symlink-install --packages-select patrol_perception \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release
+```
+
+**Jalur A2 — Native Ubuntu 24.04 (ROS 2 Jazzy + ONNX Runtime C++):**
+Gunakan `-DPATROL_ENABLE_TENSORRT=OFF` bila ingin memaksa pemakaian ONNX Runtime C++ saja secara bersih di Laptop:
+
+```bash
+cd ~/patrol_ws
+source /opt/ros/jazzy/setup.bash
+colcon build --symlink-install --packages-select patrol_perception \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release -DPATROL_ENABLE_TENSORRT=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+source install/setup.bash
+```
+
+> **Verifikasi Output CMake:** Pastikan baris log konfigurasi menampilkan:
+> `-- [patrol_perception] Backends: TRT=OFF, ORT=ON, OpenCV_DNN=ON`
+
+#### 3. Menjalankan Node Standby di Laptop
+
+```bash
+# 1. Mode webcam USB langsung (indeks 0) dengan jendela pratinjau GUI lokal
+ros2 launch patrol_perception perception_standby.launch.py \
+  model_path:=models/yolo11s.onnx \
+  use_direct_camera:=true camera_source:=0 show_gui:=true
+
+# 2. Mode kamera ZED lewat USB UVC (memotong separuh kiri stereo tanpa ZED SDK)
+ros2 launch patrol_perception perception_standby.launch.py \
+  model_path:=models/yolo11s.onnx \
+  use_direct_camera:=true camera_source:=0 stereo_left:=true show_gui:=true
+
+# 3. Mode pengujian video offline (berhenti otomatis saat EOF)
+ros2 launch patrol_perception perception_standby.launch.py \
+  model_path:=models/yolo11s.onnx \
+  use_direct_camera:=true camera_source:=/path/ke/sample.mp4 show_gui:=true
+
+# 4. Mode topik ROS 2 (standby menerima stream dari node kamera eksternal, mode headless)
+ros2 launch patrol_perception perception_standby.launch.py \
+  model_path:=models/yolo11s.onnx \
+  use_direct_camera:=false image_topic:=/camera/image_raw
+```
+
+Tekan **`q`** / **`ESC`** (saat `show_gui:=true`) atau **`Ctrl+C`** untuk menghentikan node dengan bersih.
+
+---
+
+### D. Opsi B — Build & Deployment di Jetson AGX Xavier (TensorRT 8.5.2 FP16 + Docker)
+
+**Prasyarat *Host* Jetson (L4T R35.4.1 / JetPack 5.1.2):**
+- *Runtime* minimal di *host* sudah terpasang: `cuda-cudart-11-4`, `libcublas-11-4`, `libcudnn8`, `libnvinfer8`, `libnvinfer-plugin8`, `libnvinfer-dev`, `libnvinfer-bin`, `libcudla-11-4`, dan `nvidia-docker2`.
+- *Bridge* GPU *host* di-mount otomatis (*read-only*) oleh `scripts/run_docker.sh` (`/usr/local/cuda-11.4`, `/opt/trt-include`, `/opt/trt-lib`), beserta passthrough opsional `/dev/video*` ketika kamera terpasang.
+
+**1. Salin `models/yolo11s.onnx` dari Laptop ke Jetson:**
+```bash
+# Jalankan di Laptop (sesuaikan user/IP Jetson; 192.168.55.1 untuk USB-C)
+scp ~/patrol_ws/models/yolo11s.onnx patrol@192.168.55.1:~/patrol_ws/models/
+```
+
+**2. Kompilasi TensorRT FP16 `.engine` di *Host* Jetson (satu kali, ~2–5 menit):**
+```bash
+cd ~/patrol_ws
+# Kunci profil daya & frekuensi clock agar TensorRT memilih kernel tercepat
 sudo nvpmodel -m 0
 sudo jetson_clocks
 
 ./scripts/export_yolo11s.sh engine
 ```
 
-**3. Verify GPU inference latency (no camera required):**
+**3. *Benchmark* Latensi GPU Tanpa Kamera:**
 ```bash
 ./scripts/export_yolo11s.sh benchmark
 ```
-Expected median **GPU Compute Time**: **8–13 ms** (~75–120 FPS peak). During patrol operation, throttle perception to **15–20 Hz** so >75% GPU headroom remains available for ZED depth and navigation.
+Target median **GPU Compute Time**: **8–13 ms** (~75–120 FPS puncak). Saat operasional patroli, node membatasi laju inferensi ke `max_fps:=15.0` agar **>75% *headroom* GPU** tetap tersedia untuk ZED depth dan navigasi.
 
-**4. Verify Docker GPU & TensorRT access inside `patrol-ros2:humble`:**
+**4. Verifikasi Mount TensorRT & CUDA di Dalam Container `patrol-ros2:humble`:**
 ```bash
 ./scripts/run_docker.sh bash -c \
   "ls /dev/nvhost-gpu /opt/trt-include/NvInfer.h /opt/trt-lib/libnvinfer.so.8 && \
-   (ldd /opt/trt-lib/libnvinfer.so.8 | grep 'not found' || echo 'OK: TensorRT ready in Docker')"
+   (ldd /opt/trt-lib/libnvinfer.so.8 | grep 'not found' || echo 'OK: TensorRT siap di dalam Docker')"
 ```
 
-> **Note on `.engine` portability:** TensorRT engines are hardware- and version-specific. Always compile `yolo11s_fp16.engine` directly on the target Jetson AGX Xavier, and never run raw `trtexec` engines through the `ultralytics` Python wrapper (use a C++ TensorRT / ROS 2 perception node for `trtexec` engines).
+**5. Rebuild Image Docker (sekali) & Build `patrol_perception` di Jetson:**
+```bash
+cd ~/patrol_ws
+./scripts/run_docker.sh build
+./scripts/run_docker.sh colcon build --symlink-install --packages-select patrol_perception \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release
+```
+Pastikan log CMake di dalam container mencetak:
+`-- [patrol_perception] Backends: TRT=ON, ORT=OFF, OpenCV_DNN=ON`
+
+**6. Menjalankan Node Standby di Jetson (Saat Kamera Sudah Terpasang):**
+```bash
+# Mode topik ROS 2 (misal dari driver kamera ZED/USB ROS 2, headless-safe)
+./scripts/run_docker.sh ros2 launch patrol_perception perception_standby.launch.py \
+  model_path:=models/yolo11s_fp16.engine \
+  use_direct_camera:=false image_topic:=/camera/image_raw max_fps:=15.0
+
+# Atau mode direct kamera ZED lewat USB UVC (tanpa ZED SDK, potong sisi kiri, headless-safe)
+./scripts/run_docker.sh ros2 launch patrol_perception perception_standby.launch.py \
+  model_path:=models/yolo11s_fp16.engine \
+  use_direct_camera:=true camera_source:=/dev/video0 stereo_left:=true max_fps:=15.0
+```
+
+> **Catatan Portabilitas `.engine`:** File `.engine` TensorRT terikat pada arsitektur GPU dan versi TensorRT spesifik. Selalu kompilasi `models/yolo11s_fp16.engine` langsung di Jetson AGX Xavier target menggunakan `./scripts/export_yolo11s.sh engine`.
+
+---
+
+### E. Daftar Topik ROS 2, Parameter, dan Verifikasi Output
+
+#### Topik ROS 2 (`patrol_perception`)
+
+| Arah | Topik | Tipe Pesan | QoS / Keterangan |
+| --- | --- | --- | --- |
+| Sub | `/camera/image_raw` *(dapat diubah via `image_topic`)* | `sensor_msgs/msg/Image` | `SensorDataQoS().keep_last(1)` (BestEffort, tanpa penumpukan antrean frame lama; aktif saat `use_direct_camera:=false`) |
+| Pub | `/perception/detections_json` | `std_msgs/msg/String` | Payload JSON ringan (`stamp`, `backend`, `infer_ms`, `fps`, `counts`, `detections`) |
+| Pub | `/perception/debug_image` | `sensor_msgs/msg/Image` | ***Lazy rendering***: hanya digambar dan dipublikasikan bila ada minimal 1 subscriber aktif |
+
+#### Parameter Penting (`perception_standby.launch.py` / `yolo_detector_node`)
+
+| Parameter | Default | Keterangan |
+| --- | --- | --- |
+| `model_path` | `""` *(otomatis)* | Path ke `.engine` (TensorRT) atau `.onnx` (ORT/OpenCV); kosong otomatis memilih `models/yolo11s_fp16.engine` (bila TRT aktif) lalu `models/yolo11s.onnx` |
+| `backend` | `auto` | Pilihan backend: `auto`, `tensorrt`, `onnxruntime`, atau `opencv` |
+| `imgsz` | `640` | Resolusi input inferensi (kelipatan 32, *letterbox* menjaga rasio aspek) |
+| `conf_thresh` / `iou_thresh` | `0.45` / `0.45` | Ambang *confidence* dan IoU untuk NMS (*class-aware*) |
+| `max_fps` | `15.0` | Pembatas *frame rate* (*rate throttling*) untuk menjaga *headroom* GPU/CPU |
+| `use_direct_camera` | `false` | `false`: subscribe topik ROS 2; `true`: baca langsung via `cv::VideoCapture` |
+| `camera_source` | `"0"` | Indeks kamera (`0`), `/dev/videoX`, URL RTSP, atau path video `.mp4` |
+| `image_topic` | `"/camera/image_raw"` | Topik gambar input saat `use_direct_camera:=false` |
+| `stereo_left` | `false` | Potong separuh kiri frame (`width / 2`) untuk stream UVC stereo kamera ZED |
+| `show_gui` | `false` | Tampilkan jendela OpenCV lokal (otomatis nonaktif jika `$DISPLAY` kosong / SSH) |
+| `target_classes` | `[0, 2, 3, 5, 7, 15, 16]` | Daftar ID kelas COCO target (*pre-NMS filtering*: `person`, `car`, `motorcycle`, `bus`, `truck`, `cat`, `dog`; kosongkan `[]` untuk seluruh 80 kelas) |
+
+#### Contoh Cek Output Deteksi
+
+Di terminal kedua (Laptop atau sesi `docker exec` di Jetson), pantau hasil deteksi secara langsung:
+
+```bash
+ros2 topic echo /perception/detections_json
+```
+
+Contoh format payload JSON yang diterbitkan:
+
+```json
+{"stamp":1733500123.456,"backend":"TensorRT 8.5.2 (GPU)","infer_ms":9.84,"fps":15.0,"counts":{"car":1,"person":2},"detections":[{"label":"person","class_id":0,"conf":0.892,"bbox_xyxy":[142,96,318,472]},{"label":"person","class_id":0,"conf":0.764,"bbox_xyxy":[410,115,522,460]},{"label":"car","class_id":2,"conf":0.831,"bbox_xyxy":[620,210,1180,590]}]}
+```
+
+Untuk memeriksa visualisasi *bounding box* jarak jauh dari Laptop tanpa mengaktifkan jendela GUI di Jetson:
+
+```bash
+ros2 run rqt_image_view rqt_image_view /perception/debug_image
+```

@@ -1,0 +1,49 @@
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+
+
+def generate_launch_description():
+    def arg(name, default, desc):
+        return DeclareLaunchArgument(name, default_value=default, description=desc)
+
+    def param(name, value_type):
+        return ParameterValue(LaunchConfiguration(name), value_type=value_type)
+
+    args = [
+        arg('model_path', '', 'Path model (.engine/.onnx); kosong = deteksi otomatis'),
+        arg('backend', 'auto', 'Backend inferensi: auto, tensorrt, onnxruntime, atau opencv'),
+        arg('imgsz', '640', 'Ukuran input inferensi (kelipatan 32, default 640)'),
+        arg('conf_thresh', '0.45', 'Ambang confidence deteksi (0.0..1.0)'),
+        arg('iou_thresh', '0.45', 'Ambang IoU untuk NMS (0.0..1.0)'),
+        arg('max_fps', '15.0', 'Batas FPS maksimum untuk menjaga headroom GPU/CPU'),
+        arg('use_direct_camera', 'false', 'Input kamera langsung (true) atau topik ROS (false)'),
+        arg('camera_source', '0', 'Sumber kamera: indeks (0), /dev/videoX, RTSP, atau video'),
+        arg('image_topic', '/camera/image_raw', 'Topik gambar ROS (use_direct_camera:=false)'),
+        arg('stereo_left', 'false', 'Potong sisi kiri frame (UVC stereo ZED tanpa ZED SDK)'),
+        arg('show_gui', 'false', 'Tampilkan jendela OpenCV (nonaktif otomatis jika headless)'),
+    ]
+
+    detector_node = Node(
+        package='patrol_perception',
+        executable='yolo_detector_node',
+        name='yolo_detector_node',
+        output='screen',
+        parameters=[{
+            'model_path': LaunchConfiguration('model_path'),
+            'backend': LaunchConfiguration('backend'),
+            'imgsz': param('imgsz', int),
+            'conf_thresh': param('conf_thresh', float),
+            'iou_thresh': param('iou_thresh', float),
+            'max_fps': param('max_fps', float),
+            'use_direct_camera': param('use_direct_camera', bool),
+            'camera_source': LaunchConfiguration('camera_source'),
+            'image_topic': LaunchConfiguration('image_topic'),
+            'stereo_left': param('stereo_left', bool),
+            'show_gui': param('show_gui', bool),
+        }],
+    )
+
+    return LaunchDescription([*args, detector_node])
