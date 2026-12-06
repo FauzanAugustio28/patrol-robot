@@ -479,4 +479,107 @@ TEST(IntegratorTest, MultiFixDatumTimeoutLocksFallbackAverage)
   EXPECT_NEAR(integ.datumAlt(), 12.0, 1e-6);
 }
 
+TEST(IntegratorTest, AdaptiveCovarianceInflatesBoundedOnModerateMultipath)
+{
+  IntegratorConfig cfg_adapt;
+  cfg_adapt.datum_avg_samples = 1;
+  cfg_adapt.zupt_enabled = false;
+  cfg_adapt.gps_adaptive_cov_enabled = true;
+  cfg_adapt.gps_adaptive_d2_ref = 2.0;
+  cfg_adapt.gps_adaptive_gain = 1.0;
+  cfg_adapt.gps_adaptive_scale_min = 1.0;
+  cfg_adapt.gps_adaptive_scale_max = 10.0;
+
+  IntegratorConfig cfg_fixed = cfg_adapt;
+  cfg_fixed.gps_adaptive_cov_enabled = false;
+
+  PatrolIntegrator integ_adapt(cfg_adapt), integ_fixed(cfg_fixed);
+  int64_t t = 1 * kSec;
+  for (auto * p : {&integ_adapt, &integ_fixed}) {
+    feedImu(*p, kPi * 0.5, 0.0, t);
+    feedOdom(*p, 0.5, 0.0, t);
+    feedGps(*p, kRefLat, kRefLon, 1.0, t);
+    ASSERT_TRUE(p->step(t).gps.fused);
+  }
+
+  // Inject a 5.0 m North multipath bias (d^2 ~ 10 < gate 16): adaptive covariance inflates
+  // within [scale_min, scale_max] and resists the pull more strongly than fixed covariance.
+  t += 500 * kMs;
+  for (auto * p : {&integ_adapt, &integ_fixed}) {
+    feedImu(*p, kPi * 0.5, 0.0, t);
+    feedOdom(*p, 0.0, 0.0, t);
+    feedGps(*p, kRefLat + 5.0 * kDegPerMNorth, kRefLon, 1.0, t);
+  }
+  const auto ws_adapt = integ_adapt.step(t);
+  const auto ws_fixed = integ_fixed.step(t);
+  EXPECT_TRUE(ws_adapt.gps.fused && ws_fixed.gps.fused);
+  EXPECT_GT(ws_adapt.gps.mahalanobis_d2, 2.0);
+  EXPECT_GT(ws_adapt.gps.cov_inflation_scale, 1.5);
+  EXPECT_LE(ws_adapt.gps.cov_inflation_scale, 10.0);
+  EXPECT_LT(ws_adapt.ekf.y, ws_fixed.ekf.y);
+}
+
+TEST(IntegratorTest, CogFusesOnlyDuringStraightFastMotionAndCorrectsMagBias)
+{
+  IntegratorConfig cfg;
+  cfg.datum_avg_samples = 1;
+  cfg.cog_enabled = true;
+  cfg.cog_min_vx_mps = 0.6;
+  cfg.cog_max_wz_rad_s = 0.1;
+  cfg.cog_min_disp_m = 1.5;
+  cfg.cog_bias_alpha = 0.35;
+  PatrolIntegrator integ(cfg);
+
+  const double true_yaw = kPi * 0.5;          // True North (90 deg)
+  const double mag_bias = 15.0 * kPi / 180.0; // +15 deg BNO08x hard-iron bias
+  const double biased_imu_yaw = true_yaw + mag_bias;
+  int64_t t = 1 * kSec;
+
+  feedImu(integ, biased_imu_yaw, 0.0, t);
+  feedOdom(integ, 0.0, 0.0, t);
+  feedGps(integ, kRefLat, kRefLon, 1.0, t, 0.0, 8);
+  ASSERT_TRUE(integ.step(t).gps.fused);
+
+  // 1) Turning (wz = 0.25 > 0.1) at 0.8 m/s -> COG MUST NOT fuse!
+  for (int i = 1; i <= 6; ++i) {
+    t += 500 * kMs;
+    feedImu(integ, biased_imu_yaw, 0.25, t);
+    feedOdom(integ, 0.8, 0.25, t);
+    feedGps(integ, kRefLat + (i * 2.0) * kDegPerMNorth, kRefLon, 1.0, t, 0.0, 8);
+    EXPECT_FALSE(integ.step(t).gps.cog_fused);
+  }
+  EXPECT_NEAR(integ.magYawBiasRad(), 0.0, 1e-9);
+
+  // 2) Slow motion (vx = 0.3 < 0.6) -> COG MUST NOT fuse!
+  for (int i = 7; i <= 10; ++i) {
+    t += 500 * kMs;
+    feedImu(integ, biased_imu_yaw, 0.0, t);
+    feedOdom(integ, 0.3, 0.0, t);
+    feedGps(integ, kRefLat + (i * 2.0) * kDegPerMNorth, kRefLon, 1.0, t, 0.0, 8);
+    EXPECT_FALSE(integ.step(t).gps.cog_fused);
+  }
+  EXPECT_NEAR(integ.magYawBiasRad(), 0.0, 1e-9);
+
+  // 3) Straight fast forward motion (vx = 1.0 > 0.6, |wz| = 0.0 < 0.1) due North ->
+  // COG fuses and learns the +15 deg BNO08x magnetometer bias.
+  int cog_fusions = 0;
+  double y_true = 20.0;
+  for (int i = 1; i <= 20; ++i) {
+    for (int sub = 0; sub < 10; ++sub) {
+      t += 50 * kMs;
+      y_true += 1.0 * 0.05;
+      feedImu(integ, biased_imu_yaw, 0.0, t);
+      feedOdom(integ, 1.0, 0.0, t);
+      if (sub == 9) {
+        feedGps(integ, kRefLat + y_true * kDegPerMNorth, kRefLon, 1.0, t, 0.0, 9);
+      }
+      if (integ.step(t).gps.cog_fused) {++cog_fusions;}
+    }
+  }
+  EXPECT_GE(cog_fusions, 3);
+  EXPECT_GT(integ.magYawBiasRad(), 0.18);
+  EXPECT_NEAR(integ.magYawBiasRad(), mag_bias, 0.05);
+  EXPECT_NEAR(integ.step(t).ekf.heading_rad, true_yaw, 0.08);
+}
+
 }  // namespace

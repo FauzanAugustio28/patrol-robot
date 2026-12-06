@@ -88,7 +88,8 @@ void formatStateJson(
         "\"gps\":{\"valid\":%s,\"fused\":%s,\"zupt_frozen\":%s,\"datum_ready\":%s,"
         "\"datum_status\":\"%s\",\"datum_samples\":%d,\"datum_target\":%d,\"satellites\":%d,"
         "\"lat\":%.7f,\"lon\":%.7f,\"alt\":%.2f,\"x\":%.3f,\"y\":%.3f,"
-        "\"hdop\":%.2f,\"hdop_ok\":%s,\"hdop_source\":\"%s\",\"sigma_m\":%.2f},"
+        "\"hdop\":%.2f,\"hdop_ok\":%s,\"hdop_source\":\"%s\",\"sigma_m\":%.2f,"
+        "\"mahalanobis_d2\":%.2f,\"cov_scale\":%.2f,\"cog_fused\":%s,\"mag_bias_deg\":%.2f},"
         "\"imu\":{\"valid\":%s,\"heading_deg\":%.3f,\"yaw_rate_rad_s\":%.4f,"
         "\"accel_x\":%.3f,\"accel_y\":%.3f},"
         "\"ekf\":{\"valid\":%s,\"x\":%.3f,\"y\":%.3f,\"heading_deg\":%.3f,"
@@ -104,6 +105,8 @@ void formatStateJson(
         ws.gps.lat, ws.gps.lon, noNegZero3(ws.gps.alt), noNegZero3(ws.gps.x), noNegZero3(ws.gps.y),
         ws.gps.hdop, boolJson(ws.gps.hdop_ok),
         patrol_bridge::hdopSourceName(ws.gps.hdop_source), ws.gps.sigma_m,
+        ws.gps.mahalanobis_d2, ws.gps.cov_inflation_scale,
+        boolJson(ws.gps.cog_fused), noNegZero3(ws.gps.mag_yaw_bias_deg),
         boolJson(ws.imu.valid), safeDeg3(ws.imu.heading_deg), ws.imu.yaw_rate_rad_s,
         noNegZero3(ws.imu.accel_x), noNegZero3(ws.imu.accel_y),
         boolJson(ws.ekf.valid), noNegZero3(ws.ekf.x), noNegZero3(ws.ekf.y),
@@ -172,6 +175,21 @@ public:
     param("gps_min_std_m", cfg.gps_min_std_m);
     param("gps_mahalanobis_gate", cfg.gps_mahalanobis_gate);
     param("gps_resync_rejects", cfg.gps_resync_rejects);
+    param("gps_adaptive_cov_enabled", cfg.gps_adaptive_cov_enabled);
+    param("gps_adaptive_d2_ref", cfg.gps_adaptive_d2_ref);
+    param("gps_adaptive_gain", cfg.gps_adaptive_gain);
+    param("gps_adaptive_scale_min", cfg.gps_adaptive_scale_min);
+    param("gps_adaptive_scale_max", cfg.gps_adaptive_scale_max);
+    param("cog_enabled", cfg.cog_enabled);
+    param("cog_min_vx_mps", cfg.cog_min_vx_mps);
+    param("cog_max_wz_rad_s", cfg.cog_max_wz_rad_s);
+    param("cog_max_hdop", cfg.cog_max_hdop);
+    param("cog_min_satellites", cfg.cog_min_satellites);
+    param("cog_min_disp_m", cfg.cog_min_disp_m);
+    param("cog_yaw_var_rad2", cfg.cog_yaw_var_rad2);
+    param("cog_max_innov_rad", cfg.cog_max_innov_rad);
+    param("cog_bias_alpha", cfg.cog_bias_alpha);
+    param("cog_max_bias_rad", cfg.cog_max_bias_rad);
     param("datum_avg_samples", cfg.datum_avg_samples);
     param("datum_avg_timeout_sec", cfg.datum_avg_timeout_sec);
     param("datum_max_hdop", cfg.datum_max_hdop);

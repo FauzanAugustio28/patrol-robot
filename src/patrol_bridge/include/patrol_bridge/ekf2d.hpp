@@ -162,6 +162,25 @@ public:
     return true;
   }
 
+  // Evaluates 2-DOF Mahalanobis distance squared d^2 = y^T S^-1 y without mutating state.
+  bool positionMahalanobisSq(
+    double zx_m, double zy_m, double var_x_m2, double var_y_m2, double & out_d2) const noexcept
+  {
+    if (!std::isfinite(zx_m) || !std::isfinite(zy_m) ||
+      !allPositive({var_x_m2, var_y_m2})) {return false;}
+    const double rx = std::max(cfg_.min_var, var_x_m2), ry = std::max(cfg_.min_var, var_y_m2);
+    const double y0 = zx_m - x_[X], y1 = zy_m - x_[Y];
+    const double s00 = P_[X][X] + rx, s01 = P_[X][Y], s10 = P_[Y][X], s11 = P_[Y][Y] + ry;
+    const double det = s00 * s11 - s01 * s10;
+    if (!std::isfinite(det) || det <= kMinDet) {return false;}
+    const double inv = 1.0 / det;
+    const double si00 = s11 * inv, si01 = -s01 * inv, si10 = -s10 * inv, si11 = s00 * inv;
+    const double d2 = y0 * (si00 * y0 + si01 * y1) + y1 * (si10 * y0 + si11 * y1);
+    if (!std::isfinite(d2) || d2 < 0.0) {return false;}
+    out_d2 = d2;
+    return true;
+  }
+
   // Joint 2D position (X, Y) Joseph-form update with 2-DOF Mahalanobis chi^2 outlier gate.
   bool updatePosition2D(
     double zx_m, double zy_m, double var_x_m2, double var_y_m2, double gate_sq = 0.0) noexcept

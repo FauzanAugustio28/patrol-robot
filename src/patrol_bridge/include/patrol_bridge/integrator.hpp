@@ -119,6 +119,24 @@ struct IntegratorConfig
   double gps_min_std_m = 1.5;          // realistic non-RTK 1-sigma floor (nominal 2-5 m accuracy)
   double gps_mahalanobis_gate = 16.0;  // 2-DOF chi^2 gate (~4 sigma) for multipath rejection
   int gps_resync_rejects = 5;          // consistent gated GPS fixes before blackout resync
+  // Adaptive GPS covariance inflation based on 2-DOF innovation Mahalanobis d^2.
+  bool gps_adaptive_cov_enabled = true;
+  double gps_adaptive_d2_ref = 2.0;      // 2-DOF expected innovation E[d^2] = 2.0
+  double gps_adaptive_gain = 1.0;        // inflation slope above d2_ref
+  double gps_adaptive_scale_min = 1.0;   // lower bound on variance inflation factor
+  double gps_adaptive_scale_max = 25.0;  // upper bound on variance inflation factor (5x sigma)
+  // GPS Course-Over-Ground (COG) heading fusion for BNO08x magnetometer bias correction.
+  // Strictly enabled ONLY during straight forward motion (never stationary or turning).
+  bool cog_enabled = true;
+  double cog_min_vx_mps = 0.6;           // minimum forward speed (m/s)
+  double cog_max_wz_rad_s = 0.1;         // maximum angular rate (rad/s)
+  double cog_max_hdop = 2.5;             // maximum HDOP for trustworthy COG
+  int cog_min_satellites = 6;            // minimum satellites (when satellite count available)
+  double cog_min_disp_m = 1.5;           // minimum ENU chord distance (m) to compute COG
+  double cog_yaw_var_rad2 = 0.04;        // measurement variance for COG yaw update (~11.5 deg 1-sig)
+  double cog_max_innov_rad = 0.79;       // ~45 deg innovation cap against multipath/reverse errors
+  double cog_bias_alpha = 0.2;           // low-pass gain for online BNO08x magnetometer bias
+  double cog_max_bias_rad = 0.52;        // ~30 deg clamp on learned magnetometer bias
   // Multi-fix ENU auto-datum averaging for non-RTK GPS startup accuracy.
   int datum_avg_samples = 8;           // N initial quality-filtered fixes to average (default 5-10)
   double datum_avg_timeout_sec = 15.0; // timeout before locking fallback average of collected fixes
@@ -146,10 +164,17 @@ struct IntegratorConfig
     return allPositive({
         gps_timeout_sec, imu_timeout_sec, ekf_timeout_sec, odom_timeout_sec, max_hdop,
         gps_hdop_scale_m, gps_min_std_m, gps_mahalanobis_gate,
+        gps_adaptive_d2_ref, gps_adaptive_scale_min, gps_adaptive_scale_max,
+        cog_min_vx_mps, cog_max_wz_rad_s, cog_max_hdop, cog_min_disp_m,
+        cog_yaw_var_rad2, cog_max_innov_rad, cog_max_bias_rad,
         datum_avg_timeout_sec, datum_max_hdop,
         zupt_enter_vx_mps, zupt_enter_wz_rad_s, zupt_exit_vx_mps, zupt_exit_wz_rad_s,
         imu_yaw_gate_rad,
         default_imu_yaw_var, default_imu_gz_var, default_odom_vx_var, default_odom_wz_var}) &&
+           std::isfinite(gps_adaptive_gain) && gps_adaptive_gain >= 0.0 &&
+           gps_adaptive_scale_min >= 1.0 && gps_adaptive_scale_max >= gps_adaptive_scale_min &&
+           std::isfinite(cog_bias_alpha) && cog_bias_alpha > 0.0 && cog_bias_alpha <= 1.0 &&
+           cog_min_satellites >= 0 &&
            datum_avg_samples >= 1 && datum_min_satellites >= 0 &&
            std::isfinite(datum_alt_m) &&
            std::isfinite(zupt_enter_debounce_sec) && zupt_enter_debounce_sec >= 0.0 &&
@@ -163,13 +188,15 @@ struct IntegratorConfig
 struct GpsState
 {
   bool valid = false, fix_ok = false, hdop_ok = false, datum_ready = false, fused = false;
-  bool zupt_frozen = false;
+  bool zupt_frozen = false, cog_fused = false;
   int satellites = -1;
   int datum_samples = 0;
   int datum_target_samples = 1;
   DatumStatus datum_status = DatumStatus::UNINITIALIZED;
   double lat = 0.0, lon = 0.0, alt = 0.0, hdop = -1.0;
   double x = 0.0, y = 0.0, var_x = 0.0, var_y = 0.0, sigma_m = 0.0;
+  double mahalanobis_d2 = 0.0, cov_inflation_scale = 1.0;
+  double cog_yaw_deg = 0.0, mag_yaw_bias_deg = 0.0;
   HdopSource hdop_source = HdopSource::NONE;
 };
 struct ImuState
@@ -272,14 +299,21 @@ public:
       imu_.invalidate(stamp_ns);
       return false;
     }
+    // Subtract online BNO08x magnetometer yaw bias estimated from straight-motion GPS COG.
+    // On a 4WD chassis with DC motors, BTS7960 drivers, and LiPo power buses, hard/soft-iron
+    // fields bias the magnetometer by 5-25 deg; COG is immune to magnetism and gradually
+    // removes that bias so the corrected heading persists even when slowing, turning, or stopped.
+    last_raw_imu_yaw_rad_ = yaw;
+    has_last_raw_imu_yaw_ = true;
+    const double corrected_yaw = wrapPi(yaw - mag_yaw_bias_rad_);
     imu_.store(
-      {true, yaw, radToDeg360(yaw), cleanZero(yaw_rate_rad_s),
+      {true, corrected_yaw, radToDeg360(corrected_yaw), cleanZero(yaw_rate_rad_s),
         cleanZero(ax_mps2), cleanZero(ay_mps2)}, true, stamp_ns);
     if (cfg_.use_internal_ekf && advanceEkf(stamp_ns, imu_timeout_ns_)) {
       updateBothScalar(Ekf2D::W, yaw_rate_rad_s, cov_gz, cfg_.default_imu_gz_var);
       double r_yaw = 0.0;
       if (resolveVar(cov_yaw, cfg_.default_imu_yaw_var, r_yaw)) {
-        fuseYawWithGate(yaw, r_yaw);
+        fuseYawWithGate(corrected_yaw, r_yaw);
         ekf_active_ = true;
       }
     }
@@ -368,6 +402,7 @@ public:
   DatumStatus datumStatus() const noexcept {return datum_status_;}
   int datumUsedSamples() const noexcept {return datum_used_samples_;}
   int datumTargetSamples() const noexcept {return cfg_.datum_avg_samples;}
+  double magYawBiasRad() const noexcept {return mag_yaw_bias_rad_;}
 
 private:
   static constexpr double kMinMeasVar = 1e-4, kImuClusterTolRad = 0.25;
@@ -523,6 +558,20 @@ private:
     const bool motion_fresh = (odom_fresh && out.odom.valid) ||
       (imu_fresh && out.imu.valid) || (heading_fresh && out.direct_heading.valid);
     updateZupt(now_ns, odom_fresh, out.odom, imu_fresh, out.imu);
+
+    // COG motion gate: strictly require straight forward speed > cog_min_vx_mps and
+    // low angular rate |wz| < cog_max_wz_rad_s; immediately clear anchor whenever stationary,
+    // reversing, or turning so curved segments never generate false chord headings.
+    const bool cog_motion_ok =
+      cfg_.cog_enabled && !zupt_frozen_ && odom_fresh && out.odom.valid &&
+      (out.odom.vx > cfg_.cog_min_vx_mps) &&
+      (std::abs(out.odom.wz) < cfg_.cog_max_wz_rad_s) &&
+      (!imu_fresh || !out.imu.valid ||
+      std::abs(out.imu.yaw_rate_rad_s) < cfg_.cog_max_wz_rad_s);
+    if (!cog_motion_ok) {
+      cog_anchor_valid_ = false;
+    }
+
     if (!odom_fresh || !out.odom.valid) {
       forBothEkfs([](Ekf2D & e) {e.zeroLinearVelocity();});
       if (!imu_fresh || !out.imu.valid) {forBothEkfs([](Ekf2D & e) {e.zeroAngularVelocity();});}
@@ -537,7 +586,7 @@ private:
 
     if (out.gps.valid && gps_pending_) {
       gps_pending_ = false;
-      processValidGps(out.gps, gps_fix_.last_ns);
+      processValidGps(out.gps, gps_fix_.last_ns, cog_motion_ok);
       out.gps_updated = out.gps.fused && !zupt_frozen_;
     } else if (!datum_ready_ && datum_collecting_ &&
       (now_ns - datum_collect_start_ns_) >= datum_avg_timeout_ns_)
@@ -548,12 +597,15 @@ private:
       populateGpsEnu(out.gps);
       const int64_t age = now_ns - last_gps_fused_ns_;
       out.gps.fused = has_gps_fused_ && last_gps_accepted_ && age >= 0 && age <= gps_timeout_ns_;
+      out.gps.mahalanobis_d2 = last_gps_d2_;
+      out.gps.cov_inflation_scale = last_gps_cov_scale_;
     }
     out.gps.datum_ready = datum_ready_;
     out.gps.datum_status = datum_status_;
     out.gps.datum_samples = datum_ready_ ? datum_used_samples_ : datum_strict_.count;
     out.gps.datum_target_samples = cfg_.datum_avg_samples;
     out.gps.zupt_frozen = zupt_frozen_;
+    out.gps.mag_yaw_bias_deg = cleanZero(mag_yaw_bias_rad_ * kRad2Deg);
 
     const bool ekf_fresh = ekf_active_ && (motion_fresh || (out.gps.valid && out.gps.fused));
     if (ekf_fresh) {
@@ -784,7 +836,52 @@ private:
     last_gps_fused_ns_ = stamp_ns;
   }
 
-  void processValidGps(GpsState & gps, int64_t stamp_ns) noexcept
+  void updateCogHeading(GpsState & gps, bool cog_motion_ok) noexcept
+  {
+    const bool fix_quality_ok =
+      gps.valid && gps.fused && gps.hdop > 0.0 && gps.hdop <= cfg_.cog_max_hdop &&
+      (gps.satellites < 0 || gps.satellites >= cfg_.cog_min_satellites);
+    if (!cog_motion_ok || !fix_quality_ok) {
+      cog_anchor_valid_ = false;
+      return;
+    }
+    if (!cog_anchor_valid_) {
+      cog_anchor_valid_ = true;
+      cog_anchor_x_m_ = gps.x;
+      cog_anchor_y_m_ = gps.y;
+      return;
+    }
+    const double dx = gps.x - cog_anchor_x_m_;
+    const double dy = gps.y - cog_anchor_y_m_;
+    const double disp_m = std::hypot(dx, dy);
+    if (!std::isfinite(disp_m) || disp_m < cfg_.cog_min_disp_m) {
+      return;
+    }
+
+    // True ENU Course-Over-Ground (0 = East, +pi/2 = North), immune to magnetic distortion.
+    const double cog_yaw = wrapPi(std::atan2(dy, dx));
+    const double innov = wrapPi(cog_yaw - ekf_map_.yaw());
+    cog_anchor_x_m_ = gps.x;
+    cog_anchor_y_m_ = gps.y;
+    if (std::abs(innov) > cfg_.cog_max_innov_rad) {
+      return;
+    }
+
+    // Fuse COG directly into global EKF yaw and update the persistent BNO08x magnetometer
+    // bias estimate (bias = raw_mag_yaw - true_cog_yaw) via low-pass filter.
+    ekf_map_.updateScalar(Ekf2D::YAW, cog_yaw, cfg_.cog_yaw_var_rad2, true);
+    if (has_last_raw_imu_yaw_) {
+      const double measured_bias = wrapPi(last_raw_imu_yaw_rad_ - cog_yaw);
+      const double delta_bias = wrapPi(measured_bias - mag_yaw_bias_rad_);
+      mag_yaw_bias_rad_ = std::clamp(
+        wrapPi(mag_yaw_bias_rad_ + cfg_.cog_bias_alpha * delta_bias),
+        -cfg_.cog_max_bias_rad, cfg_.cog_max_bias_rad);
+    }
+    gps.cog_fused = true;
+    gps.cog_yaw_deg = radToDeg360(cog_yaw);
+  }
+
+  void processValidGps(GpsState & gps, int64_t stamp_ns, bool cog_motion_ok) noexcept
   {
     const bool prev_accepted = last_gps_accepted_;
     last_gps_accepted_ = false;
@@ -816,6 +913,7 @@ private:
       // Hold existing global lock health alive while valid fixes arrive, without touching map->odom.
       gps.zupt_frozen = true;
       gps_rejects_ = 0;
+      cog_anchor_valid_ = false;
       if (has_gps_fused_ && prev_accepted) {
         last_gps_accepted_ = true;
         last_gps_fused_ns_ = stamp_ns;
@@ -823,10 +921,34 @@ private:
       }
       return;
     }
-    if (ekf_map_.updatePosition2D(gps.x, gps.y, gps.var_x, gps.var_y, cfg_.gps_mahalanobis_gate)) {
-      markGpsFused(gps, stamp_ns);
-      return;
+
+    // Evaluate nominal 2-DOF innovation Mahalanobis d^2 for hard gating + adaptive inflation.
+    double d2 = 0.0;
+    const bool d2_ok = ekf_map_.positionMahalanobisSq(gps.x, gps.y, gps.var_x, gps.var_y, d2);
+    if (d2_ok && d2 <= cfg_.gps_mahalanobis_gate) {
+      double scale = cfg_.gps_adaptive_scale_min;
+      if (cfg_.gps_adaptive_cov_enabled && d2 > cfg_.gps_adaptive_d2_ref) {
+        scale = 1.0 + cfg_.gps_adaptive_gain * ((d2 / cfg_.gps_adaptive_d2_ref) - 1.0);
+      }
+      scale = std::clamp(scale, cfg_.gps_adaptive_scale_min, cfg_.gps_adaptive_scale_max);
+      const double eff_vx = gps.var_x * scale;
+      const double eff_vy = gps.var_y * scale;
+      gps.mahalanobis_d2 = cleanZero(d2);
+      gps.cov_inflation_scale = scale;
+      gps.var_x = eff_vx;
+      gps.var_y = eff_vy;
+      gps.sigma_m = std::sqrt(0.5 * (eff_vx + eff_vy));
+      last_gps_d2_ = gps.mahalanobis_d2;
+      last_gps_cov_scale_ = scale;
+
+      if (ekf_map_.updatePosition2D(gps.x, gps.y, eff_vx, eff_vy, 0.0)) {
+        markGpsFused(gps, stamp_ns);
+        updateCogHeading(gps, cog_motion_ok);
+        return;
+      }
     }
+
+    cog_anchor_valid_ = false;
 
     // Track consistent gated fixes for blackout recovery while blocking random multipath spikes.
     const double dx = gps.x - last_rej_gps_x_m_, dy = gps.y - last_rej_gps_y_m_;
@@ -873,6 +995,10 @@ private:
   double last_rej_gps_x_m_ = 0.0, last_rej_gps_y_m_ = 0.0;
   bool zupt_frozen_ = false, zupt_pending_enter_ = false, zupt_pending_exit_ = false;
   int64_t zupt_enter_since_ns_ = 0, zupt_exit_since_ns_ = 0;
+  double last_gps_d2_ = 0.0, last_gps_cov_scale_ = 1.0;
+  bool has_last_raw_imu_yaw_ = false, cog_anchor_valid_ = false;
+  double last_raw_imu_yaw_rad_ = 0.0, mag_yaw_bias_rad_ = 0.0;
+  double cog_anchor_x_m_ = 0.0, cog_anchor_y_m_ = 0.0;
 };
 
 }  // namespace patrol_bridge
