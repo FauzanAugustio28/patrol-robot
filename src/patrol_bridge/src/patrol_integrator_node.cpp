@@ -84,7 +84,7 @@ void formatStateJson(
       return std::snprintf(
         dst, cap,
         "{\"timestamp\":%.3f,\"system_status\":\"%s\",\"localization_mode\":\"%s\","
-        "\"gps\":{\"valid\":%s,\"fused\":%s,\"datum_ready\":%s,"
+        "\"gps\":{\"valid\":%s,\"fused\":%s,\"zupt_frozen\":%s,\"datum_ready\":%s,"
         "\"lat\":%.7f,\"lon\":%.7f,\"x\":%.3f,\"y\":%.3f,"
         "\"hdop\":%.2f,\"hdop_ok\":%s,\"hdop_source\":\"%s\",\"sigma_m\":%.2f},"
         "\"imu\":{\"valid\":%s,\"heading_deg\":%.3f,\"yaw_rate_rad_s\":%.4f,"
@@ -96,7 +96,8 @@ void formatStateJson(
         "\"yaw_rad\":%.6f,\"vx\":%.3f,\"wz\":%.3f}}",
         timestamp_sec, patrol_bridge::systemHealthName(ws.system_status),
         patrol_bridge::localizationModeName(ws.localization_mode),
-        boolJson(ws.gps.valid), boolJson(ws.gps.fused), boolJson(ws.gps.datum_ready),
+        boolJson(ws.gps.valid), boolJson(ws.gps.fused), boolJson(ws.gps.zupt_frozen),
+        boolJson(ws.gps.datum_ready),
         ws.gps.lat, ws.gps.lon, noNegZero3(ws.gps.x), noNegZero3(ws.gps.y),
         ws.gps.hdop, boolJson(ws.gps.hdop_ok),
         patrol_bridge::hdopSourceName(ws.gps.hdop_source), ws.gps.sigma_m,
@@ -167,6 +168,13 @@ public:
     param("gps_min_std_m", cfg.gps_min_std_m);
     param("gps_mahalanobis_gate", cfg.gps_mahalanobis_gate);
     param("gps_resync_rejects", cfg.gps_resync_rejects);
+    param("zupt_enabled", cfg.zupt_enabled);
+    param("zupt_enter_vx_mps", cfg.zupt_enter_vx_mps);
+    param("zupt_enter_wz_rad_s", cfg.zupt_enter_wz_rad_s);
+    param("zupt_exit_vx_mps", cfg.zupt_exit_vx_mps);
+    param("zupt_exit_wz_rad_s", cfg.zupt_exit_wz_rad_s);
+    param("zupt_enter_debounce_sec", cfg.zupt_enter_debounce_sec);
+    param("zupt_exit_debounce_sec", cfg.zupt_exit_debounce_sec);
     param("use_internal_ekf", cfg.use_internal_ekf);
     param("heading_in_degrees", cfg.heading_in_degrees);
     param("publish_tf", publish_tf_);
@@ -372,6 +380,12 @@ private:
         get_logger(), "Datum GPS ENU terkunci di lat=%.7f, lon=%.7f",
         integrator_.datumLat(), integrator_.datumLon());
     }
+    if (ws.gps.zupt_frozen != prev_zupt_frozen_) {
+      prev_zupt_frozen_ = ws.gps.zupt_frozen;
+      RCLCPP_INFO(
+        get_logger(), "ZUPT GPS freeze -> %s",
+        ws.gps.zupt_frozen ? "FROZEN (diam)" : "ACTIVE (bergerak)");
+    }
     if (!has_prev_ || ws.system_status != prev_health_ ||
       ws.localization_mode != prev_mode_ || ws.heading_source != prev_src_)
     {
@@ -397,6 +411,7 @@ private:
   patrol_bridge::PatrolIntegrator integrator_;
   std::string map_frame_, odom_frame_, base_frame_;
   bool use_internal_ekf_ = true, publish_tf_ = true, has_prev_ = false, logged_datum_ = false;
+  bool prev_zupt_frozen_ = false;
   int64_t gps_timeout_ns_ = 0, imu_timeout_ns_ = 0, odom_timeout_ns_ = 0;
   patrol_bridge::SystemHealth prev_health_ = patrol_bridge::SystemHealth::NO_DATA;
   patrol_bridge::LocalizationMode prev_mode_ = patrol_bridge::LocalizationMode::NONE;

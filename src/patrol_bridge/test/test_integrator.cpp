@@ -253,7 +253,9 @@ TEST(IntegratorTest, CovarianceFallbackAndFixedDatumEnuAccuracy)
 
 TEST(IntegratorTest, GpsConsistentResyncVsRandomMultipath)
 {
-  PatrolIntegrator integ;
+  IntegratorConfig cfg;
+  cfg.zupt_enabled = false;  // Isolate blackout-resync logic at zero velocity
+  PatrolIntegrator integ(cfg);
   int64_t t = 1 * kSec;
   feedImu(integ, 0.0, 0.0, t);
   feedOdom(integ, 0.0, 0.0, t);
@@ -314,6 +316,74 @@ TEST(IntegratorTest, CurvedTrajectoryLongRunCovarianceHealthy)
     }
   }
   EXPECT_TRUE(std::isfinite(ekf.x()) && std::isfinite(ekf.y()) && std::isfinite(ekf.yaw()));
+}
+
+TEST(IntegratorTest, ZuptFreezesGpsAndZeroesStationaryProcessNoiseWithoutJump)
+{
+  PatrolIntegrator integ;
+  const double north = kPi * 0.5;
+  int64_t t = 1 * kSec;
+
+  // Move North so robot starts active and acquires global GPS lock.
+  runMotion(integ, north, 0.5, t, 40);
+  feedGps(integ, kRefLat, kRefLon, 1.0, t);
+  auto ws = integ.step(t);
+  ASSERT_TRUE(ws.gps.fused && !ws.gps.zupt_frozen);
+
+  // Stop for 0.5 s (< 0.8 s enter debounce): must NOT freeze yet.
+  runMotion(integ, north, 0.0, t, 10);
+  ws = integ.step(t);
+  EXPECT_FALSE(ws.gps.zupt_frozen);
+
+  // Continue stationary past enter debounce (total > 0.8 s): freezes without map->odom jump.
+  const auto pre_freeze = ws;
+  runMotion(integ, north, 0.0, t, 10);
+  ws = integ.step(t);
+  EXPECT_TRUE(ws.gps.zupt_frozen);
+  EXPECT_NEAR(ws.map_to_odom.x, pre_freeze.map_to_odom.x, 1e-6);
+  EXPECT_NEAR(ws.map_to_odom.y, pre_freeze.map_to_odom.y, 1e-6);
+
+  // Inject 3 m non-RTK stationary wander for 5 s: map->odom & cov_xy stay locked!
+  const double frozen_x = ws.ekf.x, frozen_y = ws.ekf.y, frozen_cov = ws.ekf.cov_xy;
+  const auto frozen_tf = ws.map_to_odom;
+  for (int i = 1; i <= 100; ++i) {
+    t += 50 * kMs;
+    feedImu(integ, north, 0.0, t);
+    feedOdom(integ, 0.01, 0.0, t);  // below enter threshold 0.03
+    if (i % 10 == 0) {
+      const double wander_m = (i % 20 == 0) ? 3.0 : -3.0;
+      feedGps(integ, kRefLat + wander_m * kDegPerMNorth, kRefLon, 1.0, t);
+    }
+    ws = integ.step(t);
+    EXPECT_TRUE(ws.gps.zupt_frozen);
+    EXPECT_EQ(ws.localization_mode, LocalizationMode::GLOBAL_EKF);
+  }
+  EXPECT_NEAR(ws.ekf.x, frozen_x, 1e-4);
+  EXPECT_NEAR(ws.ekf.y, frozen_y, 1e-4);
+  EXPECT_LE(ws.ekf.cov_xy, frozen_cov + 1e-9);
+  EXPECT_NEAR(ws.map_to_odom.x, frozen_tf.x, 1e-9);
+  EXPECT_NEAR(ws.map_to_odom.y, frozen_tf.y, 1e-9);
+
+  // Hysteresis deadband (0.045 m/s between 0.03 and 0.06) must NOT flicker or unfreeze.
+  runMotion(integ, north, 0.045, t, 15);
+  EXPECT_TRUE(integ.step(t).gps.zupt_frozen);
+
+  // Brief 1-tick spike (0.15 m/s for 50 ms < 0.2 s exit debounce) must NOT unfreeze.
+  t += 50 * kMs;
+  feedImu(integ, north, 0.0, t);
+  feedOdom(integ, 0.15, 0.0, t);
+  EXPECT_TRUE(integ.step(t).gps.zupt_frozen);
+  t += 50 * kMs;
+  feedImu(integ, north, 0.0, t);
+  feedOdom(integ, 0.0, 0.0, t);
+  EXPECT_TRUE(integ.step(t).gps.zupt_frozen);
+
+  // Sustained motion (0.5 m/s > 0.06 m/s for > 0.2 s) unfreezes smoothly without jump.
+  runMotion(integ, north, 0.5, t, 6);
+  ws = integ.step(t);
+  EXPECT_FALSE(ws.gps.zupt_frozen);
+  EXPECT_NEAR(ws.map_to_odom.x, frozen_tf.x, 0.05);
+  EXPECT_NEAR(ws.map_to_odom.y, frozen_tf.y, 0.05);
 }
 
 }  // namespace

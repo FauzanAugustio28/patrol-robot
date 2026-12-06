@@ -101,27 +101,33 @@ public:
   void zeroAngularVelocity() noexcept {x_[W] = 0.0;}
   void zeroVelocity() noexcept {x_[V] = 0.0; x_[W] = 0.0;}
 
-  void predict(double dt_sec) noexcept
+  void predict(double dt_sec, bool stationary = false) noexcept
   {
     if (!std::isfinite(dt_sec) || dt_sec <= 0.0) {return;}
     const double dt = std::min(dt_sec, cfg_.max_dt_sec);
-    const double v = x_[V], w = x_[W];
+    const double v = stationary ? 0.0 : x_[V];
+    const double w = stationary ? 0.0 : x_[W];
     const double yaw_mid = x_[YAW] + 0.5 * w * dt;
     const double c = std::cos(yaw_mid), s = std::sin(yaw_mid);
 
-    x_[X] += v * c * dt;
-    x_[Y] += v * s * dt;
-    x_[YAW] = wrapPi(x_[YAW] + w * dt);
+    if (!stationary) {
+      x_[X] += v * c * dt;
+      x_[Y] += v * s * dt;
+      x_[YAW] = wrapPi(x_[YAW] + w * dt);
+    }
 
     Mat5 F = identity();
-    F[X][YAW] = -v * s * dt;  F[X][V] = c * dt;  F[X][W] = -0.5 * v * s * dt * dt;
-    F[Y][YAW] = v * c * dt;   F[Y][V] = s * dt;  F[Y][W] = 0.5 * v * c * dt * dt;
-    F[YAW][W] = dt;
+    if (!stationary) {
+      F[X][YAW] = -v * s * dt;  F[X][V] = c * dt;  F[X][W] = -0.5 * v * s * dt * dt;
+      F[Y][YAW] = v * c * dt;   F[Y][V] = s * dt;  F[Y][W] = 0.5 * v * c * dt * dt;
+      F[YAW][W] = dt;
+    }
 
     Mat5 nextP = propagateCov(F);
-    const double q_xy = cfg_.q_pos_m2_s * (kStationaryPosScale + std::abs(v)) * dt;
-    if (nextP[X][X] < cfg_.max_pos_var_m2) {nextP[X][X] += q_xy;}
-    if (nextP[Y][Y] < cfg_.max_pos_var_m2) {nextP[Y][Y] += q_xy;}
+    const double q_xy = stationary ? 0.0 :
+      (cfg_.q_pos_m2_s * (kStationaryPosScale + std::abs(v)) * dt);
+    if (!stationary && nextP[X][X] < cfg_.max_pos_var_m2) {nextP[X][X] += q_xy;}
+    if (!stationary && nextP[Y][Y] < cfg_.max_pos_var_m2) {nextP[Y][Y] += q_xy;}
     if (nextP[YAW][YAW] < kMaxAuxVar) {nextP[YAW][YAW] += cfg_.q_yaw_rad2_s * dt;}
     if (nextP[V][V] < kMaxAuxVar) {nextP[V][V] += cfg_.q_vel_m2_s3 * dt;}
     if (nextP[W][W] < kMaxAuxVar) {nextP[W][W] += cfg_.q_wz_rad2_s3 * dt;}

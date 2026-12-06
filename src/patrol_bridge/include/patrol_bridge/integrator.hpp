@@ -113,6 +113,14 @@ struct IntegratorConfig
   double gps_min_std_m = 1.5;          // realistic non-RTK 1-sigma floor (nominal 2-5 m accuracy)
   double gps_mahalanobis_gate = 16.0;  // 2-DOF chi^2 gate (~4 sigma) for multipath rejection
   int gps_resync_rejects = 5;          // consistent gated GPS fixes before blackout resync
+  // Zero-velocity GPS freeze (ZUPT) with hysteresis and debounce against stationary non-RTK drift.
+  bool zupt_enabled = true;
+  double zupt_enter_vx_mps = 0.03;
+  double zupt_enter_wz_rad_s = 0.03;
+  double zupt_exit_vx_mps = 0.06;
+  double zupt_exit_wz_rad_s = 0.06;
+  double zupt_enter_debounce_sec = 0.8;
+  double zupt_exit_debounce_sec = 0.2;
   double imu_yaw_gate_rad = 0.52;      // ~30 deg gate against brief magnetic spikes
   int imu_resync_rejects = 20;         // consistent gated IMU samples before smooth North lock
   double default_imu_yaw_var = 0.02, default_imu_gz_var = 0.005;
@@ -125,8 +133,13 @@ struct IntegratorConfig
   {
     return allPositive({
         gps_timeout_sec, imu_timeout_sec, ekf_timeout_sec, odom_timeout_sec, max_hdop,
-        gps_hdop_scale_m, gps_min_std_m, gps_mahalanobis_gate, imu_yaw_gate_rad,
+        gps_hdop_scale_m, gps_min_std_m, gps_mahalanobis_gate,
+        zupt_enter_vx_mps, zupt_enter_wz_rad_s, zupt_exit_vx_mps, zupt_exit_wz_rad_s,
+        imu_yaw_gate_rad,
         default_imu_yaw_var, default_imu_gz_var, default_odom_vx_var, default_odom_wz_var}) &&
+           std::isfinite(zupt_enter_debounce_sec) && zupt_enter_debounce_sec >= 0.0 &&
+           std::isfinite(zupt_exit_debounce_sec) && zupt_exit_debounce_sec >= 0.0 &&
+           zupt_exit_vx_mps >= zupt_enter_vx_mps && zupt_exit_wz_rad_s >= zupt_enter_wz_rad_s &&
            gps_resync_rejects >= 1 && imu_resync_rejects >= 1 &&
            (!has_fixed_datum || isValidLatLon(datum_lat_deg, datum_lon_deg)) && ekf_cfg.isValid();
   }
@@ -135,6 +148,7 @@ struct IntegratorConfig
 struct GpsState
 {
   bool valid = false, fix_ok = false, hdop_ok = false, datum_ready = false, fused = false;
+  bool zupt_frozen = false;
   double lat = 0.0, lon = 0.0, hdop = -1.0;
   double x = 0.0, y = 0.0, var_x = 0.0, var_y = 0.0, sigma_m = 0.0;
   HdopSource hdop_source = HdopSource::NONE;
@@ -177,7 +191,10 @@ public:
   explicit PatrolIntegrator(const IntegratorConfig & cfg = IntegratorConfig{})
   : cfg_(cfg), gps_timeout_ns_(secToNs(cfg.gps_timeout_sec)),
     imu_timeout_ns_(secToNs(cfg.imu_timeout_sec)), ekf_timeout_ns_(secToNs(cfg.ekf_timeout_sec)),
-    odom_timeout_ns_(secToNs(cfg.odom_timeout_sec)), ekf_odom_(cfg.ekf_cfg), ekf_map_(cfg.ekf_cfg)
+    odom_timeout_ns_(secToNs(cfg.odom_timeout_sec)),
+    zupt_enter_debounce_ns_(secToNs(cfg.zupt_enter_debounce_sec)),
+    zupt_exit_debounce_ns_(secToNs(cfg.zupt_exit_debounce_sec)),
+    ekf_odom_(cfg.ekf_cfg), ekf_map_(cfg.ekf_cfg)
   {
     if (cfg_.has_fixed_datum) {anchorDatum(cfg_.datum_lat_deg, cfg_.datum_lon_deg, 0.0, 0.0);}
   }
@@ -420,13 +437,15 @@ private:
   {
     const bool motion_fresh = (odom_fresh && out.odom.valid) ||
       (imu_fresh && out.imu.valid) || (heading_fresh && out.direct_heading.valid);
+    updateZupt(now_ns, odom_fresh, out.odom, imu_fresh, out.imu);
     if (!odom_fresh || !out.odom.valid) {
       forBothEkfs([](Ekf2D & e) {e.zeroLinearVelocity();});
       if (!imu_fresh || !out.imu.valid) {forBothEkfs([](Ekf2D & e) {e.zeroAngularVelocity();});}
     } else if (ekf_active_ && has_ekf_stamp_ && now_ns > last_ekf_ns_) {
       const double dt = static_cast<double>(now_ns - last_ekf_ns_) * kSecPerNs;
       if (dt > 0.0 && dt <= cfg_.odom_timeout_sec) {
-        forBothEkfs([dt](Ekf2D & e) {e.predict(dt);});
+        const bool stationary = zupt_frozen_;
+        forBothEkfs([dt, stationary](Ekf2D & e) {e.predict(dt, stationary);});
         last_ekf_ns_ = now_ns;
       }
     }
@@ -434,13 +453,14 @@ private:
     if (out.gps.valid && gps_pending_) {
       gps_pending_ = false;
       processValidGps(out.gps, gps_fix_.last_ns);
-      out.gps_updated = out.gps.fused;
+      out.gps_updated = out.gps.fused && !zupt_frozen_;
     } else if (out.gps.valid && datum_ready_) {
       populateGpsEnu(out.gps);
       const int64_t age = now_ns - last_gps_fused_ns_;
       out.gps.fused = has_gps_fused_ && last_gps_accepted_ && age >= 0 && age <= gps_timeout_ns_;
     }
     out.gps.datum_ready = datum_ready_;
+    out.gps.zupt_frozen = zupt_frozen_;
 
     const bool ekf_fresh = ekf_active_ && (motion_fresh || (out.gps.valid && out.gps.fused));
     if (ekf_fresh) {
@@ -493,10 +513,61 @@ private:
     if (dt > cfg_.ekf_cfg.max_dt_sec) {
       forBothEkfs([](Ekf2D & e) {e.zeroVelocity();});  // avoid runaway across gaps
     } else {
-      forBothEkfs([dt](Ekf2D & e) {e.predict(dt);});
+      const bool stationary = zupt_frozen_;
+      forBothEkfs([dt, stationary](Ekf2D & e) {e.predict(dt, stationary);});
     }
     last_ekf_ns_ = stamp_ns;
     return true;
+  }
+
+  void updateZupt(
+    int64_t now_ns, bool odom_fresh, const OdomState & odom,
+    bool imu_fresh, const ImuState & imu) noexcept
+  {
+    if (!cfg_.zupt_enabled || !odom_fresh || !odom.valid) {
+      zupt_frozen_ = false;
+      zupt_pending_enter_ = false;
+      zupt_pending_exit_ = false;
+      return;
+    }
+    const double abs_vx = std::abs(odom.vx);
+    const double abs_wz = (imu_fresh && imu.valid) ?
+      std::max(std::abs(odom.wz), std::abs(imu.yaw_rate_rad_s)) : std::abs(odom.wz);
+
+    if (!zupt_frozen_) {
+      const bool below_enter =
+        (abs_vx < cfg_.zupt_enter_vx_mps) && (abs_wz < cfg_.zupt_enter_wz_rad_s);
+      if (below_enter) {
+        if (!zupt_pending_enter_) {
+          zupt_pending_enter_ = true;
+          zupt_enter_since_ns_ = now_ns;
+        }
+        if ((now_ns - zupt_enter_since_ns_) >= zupt_enter_debounce_ns_) {
+          zupt_frozen_ = true;
+          zupt_pending_enter_ = false;
+          zupt_pending_exit_ = false;
+        }
+      } else {
+        zupt_pending_enter_ = false;
+      }
+      return;
+    }
+
+    const bool above_exit =
+      (abs_vx > cfg_.zupt_exit_vx_mps) || (abs_wz > cfg_.zupt_exit_wz_rad_s);
+    if (above_exit) {
+      if (!zupt_pending_exit_) {
+        zupt_pending_exit_ = true;
+        zupt_exit_since_ns_ = now_ns;
+      }
+      if ((now_ns - zupt_exit_since_ns_) >= zupt_exit_debounce_ns_) {
+        zupt_frozen_ = false;
+        zupt_pending_exit_ = false;
+        zupt_pending_enter_ = false;
+      }
+    } else {
+      zupt_pending_exit_ = false;
+    }
   }
 
   void fuseYawWithGate(double yaw_rad, double r_yaw) noexcept
@@ -548,6 +619,7 @@ private:
 
   void processValidGps(GpsState & gps, int64_t stamp_ns) noexcept
   {
+    const bool prev_accepted = last_gps_accepted_;
     last_gps_accepted_ = false;
     if (!advanceEkf(stamp_ns, gps_timeout_ns_)) {return;}
 
@@ -570,6 +642,18 @@ private:
       markGpsFused(gps, stamp_ns);
       return;
     }
+    if (zupt_frozen_) {
+      // Freeze GPS position fusion while stationary to prevent non-RTK spider-webbing drift.
+      // Hold existing global lock health alive while valid fixes arrive, without touching map->odom.
+      gps.zupt_frozen = true;
+      gps_rejects_ = 0;
+      if (has_gps_fused_ && prev_accepted) {
+        last_gps_accepted_ = true;
+        last_gps_fused_ns_ = stamp_ns;
+        gps.fused = true;
+      }
+      return;
+    }
     if (ekf_map_.updatePosition2D(gps.x, gps.y, gps.var_x, gps.var_y, cfg_.gps_mahalanobis_gate)) {
       markGpsFused(gps, stamp_ns);
       return;
@@ -590,6 +674,7 @@ private:
 
   IntegratorConfig cfg_;
   int64_t gps_timeout_ns_, imu_timeout_ns_, ekf_timeout_ns_, odom_timeout_ns_;
+  int64_t zupt_enter_debounce_ns_, zupt_exit_debounce_ns_;
   TimedSample<GpsFixSample> gps_fix_;
   TimedSample<double> gps_hdop_{false, false, 0, -1.0};
   TimedSample<ImuState> imu_;
@@ -609,6 +694,8 @@ private:
   int64_t last_gps_fused_ns_ = 0;
   int gps_rejects_ = 0;
   double last_rej_gps_x_m_ = 0.0, last_rej_gps_y_m_ = 0.0;
+  bool zupt_frozen_ = false, zupt_pending_enter_ = false, zupt_pending_exit_ = false;
+  int64_t zupt_enter_since_ns_ = 0, zupt_exit_since_ns_ = 0;
 };
 
 }  // namespace patrol_bridge
