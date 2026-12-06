@@ -23,6 +23,7 @@ def generate_launch_description():
         arg('camera_source', '0', 'Sumber kamera: indeks (0), /dev/videoX, RTSP, atau video'),
         arg('image_topic', '/camera/image_raw', 'Topik gambar ROS (use_direct_camera:=false)'),
         arg('stereo_left', 'false', 'Potong sisi kiri frame (UVC stereo ZED tanpa ZED SDK)'),
+        arg('depth_enabled', 'false', 'Aktifkan fusi depth map ZED (median ROI 30% tengah)'),
         arg('show_gui', 'false', 'Tampilkan jendela OpenCV (nonaktif otomatis jika headless)'),
     ]
 
@@ -42,6 +43,7 @@ def generate_launch_description():
             'camera_source': LaunchConfiguration('camera_source'),
             'image_topic': LaunchConfiguration('image_topic'),
             'stereo_left': param('stereo_left', bool),
+            'depth_enabled': param('depth_enabled', bool),
             'show_gui': param('show_gui', bool),
         }],
     )

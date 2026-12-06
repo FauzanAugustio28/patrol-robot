@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-humble-geometry-msgs \
     ros-humble-launch-ros \
     ros-humble-nav-msgs \
+    ros-humble-rclcpp-components \
     ros-humble-sensor-msgs \
     ros-humble-std-srvs \
     ros-humble-tf2-ros \

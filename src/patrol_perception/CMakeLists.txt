@@ -9,6 +9,7 @@ option(PATROL_ENABLE_TENSORRT "Enable TensorRT backend if found" ON)
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(cv_bridge REQUIRED)
@@ -66,47 +67,62 @@ endif()
 
 message(STATUS "[patrol_perception] Backends: TRT=${PATROL_HAS_TRT}, ORT=${PATROL_HAS_ORT}, OpenCV_DNN=ON")
 
-add_executable(yolo_detector_node
+add_library(yolo_detector_component SHARED
   src/yolo11_engine.cpp
   src/yolo_detector_node.cpp
 )
 
-target_compile_features(yolo_detector_node PUBLIC cxx_std_17)
-target_include_directories(yolo_detector_node PUBLIC
+target_compile_features(yolo_detector_component PUBLIC cxx_std_17)
+target_include_directories(yolo_detector_component PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
-target_include_directories(yolo_detector_node SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_include_directories(yolo_detector_component SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
 
-ament_target_dependencies(yolo_detector_node
+ament_target_dependencies(yolo_detector_component
   rclcpp
+  rclcpp_components
   sensor_msgs
   std_msgs
   cv_bridge
 )
 
-target_link_libraries(yolo_detector_node ${OpenCV_LIBS})
-target_compile_definitions(yolo_detector_node PRIVATE PATROL_USE_OPENCV_DNN=1)
+target_link_libraries(yolo_detector_component ${OpenCV_LIBS})
+target_compile_definitions(yolo_detector_component PRIVATE PATROL_USE_OPENCV_DNN=1)
 
 if(PATROL_HAS_TRT)
-  target_compile_definitions(yolo_detector_node PRIVATE PATROL_USE_TENSORRT=1)
-  target_include_directories(yolo_detector_node SYSTEM PRIVATE ${TRT_INCLUDE_DIR} ${CUDA_INCLUDE_DIR})
-  target_link_libraries(yolo_detector_node ${TRT_LIB} ${CUDART_LIB})
+  target_compile_definitions(yolo_detector_component PRIVATE PATROL_USE_TENSORRT=1)
+  target_include_directories(yolo_detector_component SYSTEM PRIVATE
+    ${TRT_INCLUDE_DIR} ${CUDA_INCLUDE_DIR})
+  target_link_libraries(yolo_detector_component ${TRT_LIB} ${CUDART_LIB})
   if(PATROL_HAS_TRT_PLUGIN)
-    target_compile_definitions(yolo_detector_node PRIVATE PATROL_USE_TRT_PLUGIN=1)
-    target_link_libraries(yolo_detector_node ${TRT_PLUGIN_LIB})
+    target_compile_definitions(yolo_detector_component PRIVATE PATROL_USE_TRT_PLUGIN=1)
+    target_link_libraries(yolo_detector_component ${TRT_PLUGIN_LIB})
   endif()
 endif()
 
 if(PATROL_HAS_ORT)
-  target_compile_definitions(yolo_detector_node PRIVATE PATROL_USE_ONNXRUNTIME=1)
-  target_include_directories(yolo_detector_node SYSTEM PRIVATE ${ORT_INCLUDE_DIR})
-  target_link_libraries(yolo_detector_node ${ORT_LIB})
+  target_compile_definitions(yolo_detector_component PRIVATE PATROL_USE_ONNXRUNTIME=1)
+  target_include_directories(yolo_detector_component SYSTEM PRIVATE ${ORT_INCLUDE_DIR})
+  target_link_libraries(yolo_detector_component ${ORT_LIB})
 endif()
+
+set_target_properties(yolo_detector_component PROPERTIES
+  INSTALL_RPATH_USE_LINK_PATH TRUE
+)
+
+rclcpp_components_register_node(yolo_detector_component
+  PLUGIN "patrol_perception::YoloDetectorNode"
+  EXECUTABLE yolo_detector_node
+)
 
 set_target_properties(yolo_detector_node PROPERTIES
   INSTALL_RPATH_USE_LINK_PATH TRUE
 )
 
+install(TARGETS yolo_detector_component
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin)
 install(TARGETS yolo_detector_node
   DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY include/
@@ -115,6 +131,17 @@ install(DIRECTORY launch
   DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest QUIET)
+  if(ament_cmake_gtest_FOUND)
+    ament_add_gtest(test_depth_fusion test/test_depth_fusion.cpp)
+    if(TARGET test_depth_fusion)
+      target_include_directories(test_depth_fusion PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+      target_include_directories(test_depth_fusion SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
+      target_link_libraries(test_depth_fusion ${OpenCV_LIBS})
+      target_compile_features(test_depth_fusion PUBLIC cxx_std_17)
+    endif()
+  endif()
   find_package(ament_lint_auto QUIET)
   if(ament_lint_auto_FOUND)
     set(ament_cmake_copyright_FOUND TRUE)

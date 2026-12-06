@@ -35,7 +35,7 @@ Workspace ROS 2 (C++17) dan firmware STM32F407VGTX (`PatrolSTM`) untuk robot pat
 | Pub (`integrator`) | `/odometry/gps`, `/integrator/state`, `/integrator/heading_deg` | `Odometry`, `String` (JSON), `Float64` | Posisi ENU GPS (saat fix valid), status kesehatan & mode lokalisasi, heading fusi `[0, 360)` |
 | Sub opsional (`integrator`) | `/gps/fix`, `/gps/hdop`, `/gps/satellites`, `/robot/heading` | `NavSatFix`, `Float32`, `Int32`, `Float64` | Plug-and-play GPS non-RTK (aman bila belum tersedia, tanpa error/spam log) |
 | Pub opsional (`gps_driver`) | `/gps/fix`, `/gps/hdop`, `/gps/satellites` | `NavSatFix`, `Float32`, `Int32` | Driver serial GPS non-RTK NMEA/UBX (`use_gps_driver:=true`, default `false`) |
-| Standby (`perception`) | `/perception/detections_json`, `/perception/debug_image` | `String` (JSON), `Image` (*lazy*) | Deteksi objek YOLOv11s C++17 (*on-demand* via `perception_standby.launch.py`, tidak aktif otomatis) |
+| Standby (`perception`) | `/perception/detections_json`, `/perception/obstacle_speed_scale`, `/perception/debug_image` | `String` (JSON), `Float32`, `Image` (*lazy*) | Deteksi objek YOLOv11s C++17 (`rclcpp_components`, *zero-copy* ZED depth fusion opsional, *on-demand*) |
 
 **Argumen `patrol.launch.py`:** `stm_ip:=192.168.0.50`, `manual_dev:=auto` (atau `/dev/input/js0`), `manual_x:=0`, `manual_y:=1`, `btn_manual:=5`, `btn_auto:=7`, `deadzone:=0.12`, `invert_x:=true`, `invert_y:=true`, `wheel_radius:=0.05`, `track_width:=0.30`, `rpm_target:=100.0`, `use_integrator:=true`, `imu_yaw_offset_deg:=0.0`, `max_hdop:=5.0`, `use_gps_driver:=false`, `gps_port:=/dev/ttyACM0`, `gps_baudrate:=9600`, `gps_min_satellites:=6`.
 
@@ -85,16 +85,20 @@ patrol_ws/
 │   └── setup_stm32_net.sh               # Set IP statis 192.168.0.28/24 (never-default yes)
 ├── src/
 │   ├── patrol_bridge/                   # Bridge UDP <-> ROS 2, Dual 2D EKF integrator, driver GPS NMEA/UBX, unit test, & launch
-│   ├── patrol_perception/               # Package standby deteksi objek YOLOv11s C++17 (TRT / ORT / OpenCV DNN)
+│   ├── patrol_perception/               # Package standby YOLOv11s C++17 (rclcpp_components, TRT/ORT/OpenCV, ZED depth)
 │   │   ├── CMakeLists.txt
 │   │   ├── package.xml
 │   │   ├── include/patrol_perception/
+│   │   │   ├── depth_fusion.hpp         # Ekstraksi jarak 3D median ROI 30% + zona obstacle SLOW/STOP
 │   │   │   └── yolo11_engine.hpp        # Antarmuka backend inferensi & deklarasi detektor
 │   │   ├── src/
 │   │   │   ├── yolo11_engine.cpp        # Letterbox, decode [1,84,8400], NMS, & backend (TRT/ORT/OpenCV DNN)
-│   │   │   └── yolo_detector_node.cpp   # Node ROS 2 standby (dual input: ROS topic & direct camera)
-│   │   └── launch/
-│   │       └── perception_standby.launch.py
+│   │   │   └── yolo_detector_node.cpp   # Komponen ROS 2 (zero-copy, dual input, & fusi depth map ZED)
+│   │   ├── launch/
+│   │   │   ├── perception_standby.launch.py       # Peluncuran standalone standby
+│   │   │   └── perception_zed_composed.launch.py  # Component container zero-copy satu proses dengan kamera ZED
+│   │   └── test/
+│   │       └── test_depth_fusion.cpp    # Unit test ROI 30% median, fallback NaN/Inf, & zona SLOW/STOP
 │   └── patrol_teleop/                   # Node pembaca joystick Linux hotplug-safe -> /cmd_vel
 ├── firmware/
 │   ├── COLCON_IGNORE                    # Agar colcon build selalu mengabaikan folder firmware
@@ -664,6 +668,11 @@ Pastikan log CMake di dalam container mencetak:
 ./scripts/run_docker.sh ros2 launch patrol_perception perception_standby.launch.py \
   model_path:=models/yolo11s_fp16.engine \
   use_direct_camera:=true camera_source:=/dev/video0 stereo_left:=true max_fps:=15.0
+
+# Atau mode komposisi zero-copy (rclcpp_components + ZED depth fusion dalam satu proses):
+./scripts/run_docker.sh ros2 launch patrol_perception perception_zed_composed.launch.py \
+  model_path:=models/yolo11s_fp16.engine \
+  depth_enabled:=true load_zed_component:=true max_fps:=15.0
 ```
 
 > **Catatan Portabilitas `.engine`:** File `.engine` TensorRT terikat pada arsitektur GPU dan versi TensorRT spesifik. Selalu kompilasi `models/yolo11s_fp16.engine` langsung di Jetson AGX Xavier target menggunakan `./scripts/export_yolo11s.sh engine`.
@@ -676,8 +685,10 @@ Pastikan log CMake di dalam container mencetak:
 
 | Arah | Topik | Tipe Pesan | QoS / Keterangan |
 | --- | --- | --- | --- |
-| Sub | `/camera/image_raw` *(dapat diubah via `image_topic`)* | `sensor_msgs/msg/Image` | `SensorDataQoS().keep_last(1)` (BestEffort, tanpa penumpukan antrean frame lama; aktif saat `use_direct_camera:=false`) |
-| Pub | `/perception/detections_json` | `std_msgs/msg/String` | Payload JSON ringan (`stamp`, `backend`, `infer_ms`, `fps`, `counts`, `detections`) |
+| Sub | `/camera/image_raw` *(dapat diubah via `image_topic`)* | `sensor_msgs/msg/Image` | `SensorDataQoS().keep_last(1)` (BestEffort, *zero-copy* saat dijalankan di *component container*) |
+| Sub opsional | `/zed/zed_node/depth/depth_registered` & `.../camera_info` | `Image` (`32FC1`/`16UC1`), `CameraInfo` | Aktif saat `depth_enabled:=true`; ekstraksi jarak 3D median ROI 30% tengah *bounding box* tanpa *point cloud* penuh |
+| Pub | `/perception/detections_json` | `std_msgs/msg/String` | Payload JSON ringan (`stamp`, `backend`, `infer_ms`, `fps`, `obstacle`, `counts`, `detections` + `depth_m`/`pos_3d`) |
+| Pub | `/perception/obstacle_speed_scale` | `std_msgs/msg/Float32` | Faktor kecepatan patroli (`1.0` = `CLEAR`, `0.0..1.0` = `SLOW`, `0.0` = `STOP`; *fallback* aman `1.0` bila depth tidak tersedia/NaN) |
 | Pub | `/perception/debug_image` | `sensor_msgs/msg/Image` | ***Lazy rendering***: hanya digambar dan dipublikasikan bila ada minimal 1 subscriber aktif |
 
 #### Parameter Penting (`perception_standby.launch.py` / `yolo_detector_node`)
@@ -695,6 +706,11 @@ Pastikan log CMake di dalam container mencetak:
 | `stereo_left` | `false` | Potong separuh kiri frame (`width / 2`) untuk stream UVC stereo kamera ZED |
 | `show_gui` | `false` | Tampilkan jendela OpenCV lokal (otomatis nonaktif jika `$DISPLAY` kosong / SSH) |
 | `target_classes` | `[0, 2, 3, 5, 7, 15, 16]` | Daftar ID kelas COCO target (*pre-NMS filtering*: `person`, `car`, `motorcycle`, `bus`, `truck`, `cat`, `dog`; kosongkan `[]` untuk seluruh 80 kelas) |
+| `depth_enabled` | `false` *(standalone)* / `true` *(composed)* | Aktifkan ekstraksi jarak 3D dari depth map ZED; aman dimatikan atau *fallback* `CLEAR` bila depth tidak tersedia / `NaN`/`Inf` |
+| `depth_topic` / `camera_info_topic` | `/zed/zed_node/depth/depth_registered` / `.../rgb/camera_info` | Topik depth map (`32FC1` meter / `16UC1` mm) dan intrinsik kamera |
+| `depth_roi_ratio` / `depth_min_m` / `depth_max_m` | `0.30` / `0.3` / `20.0` | Rasio ROI tengah *bounding box* (30%) dan rentang jarak depth valid |
+| `obstacle_stop_dist_m` / `obstacle_slow_dist_m` | `1.2` / `3.0` | Jarak ambang `STOP` (`speed_scale=0.0`) dan mulai melambat `SLOW` (meter) |
+| `obstacle_classes` / `depth_timeout_sec` | `[0, 2, 3, 5, 7, 15, 16]` / `0.5` | Kelas target pemicu *slowing/stop* dan batas basi frame depth (detik) |
 
 #### Contoh Cek Output Deteksi
 
@@ -707,7 +723,7 @@ ros2 topic echo /perception/detections_json
 Contoh format payload JSON yang diterbitkan:
 
 ```json
-{"stamp":1733500123.456,"backend":"TensorRT 8.5.2 (GPU)","infer_ms":9.84,"fps":15.0,"counts":{"car":1,"person":2},"detections":[{"label":"person","class_id":0,"conf":0.892,"bbox_xyxy":[142,96,318,472]},{"label":"person","class_id":0,"conf":0.764,"bbox_xyxy":[410,115,522,460]},{"label":"car","class_id":2,"conf":0.831,"bbox_xyxy":[620,210,1180,590]}]}
+{"stamp":1733500123.456,"backend":"TensorRT 8.5.2 (GPU)","infer_ms":9.84,"fps":15.0,"obstacle":{"depth_available":true,"action":"SLOW","min_dist_m":2.10,"speed_scale":0.50},"counts":{"car":1,"person":1},"detections":[{"label":"person","class_id":0,"conf":0.892,"bbox_xyxy":[142,96,318,472],"depth_m":2.10,"pos_3d":[-0.42,0.11,2.10]},{"label":"car","class_id":2,"conf":0.831,"bbox_xyxy":[620,210,1180,590],"depth_m":6.45,"pos_3d":[1.85,0.20,6.45]}]}
 ```
 
 Untuk memeriksa visualisasi *bounding box* jarak jauh dari Laptop tanpa mengaktifkan jendela GUI di Jetson:
