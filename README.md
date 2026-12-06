@@ -67,6 +67,8 @@ patrol_ws/
 ├── .vscode/                  # Konfigurasi portabel VS Code (ekstensi, IntelliSense, task build)
 ├── docker/
 │   └── Dockerfile            # Image minimal ros:humble-ros-base (arm64 & amd64)
+├── docs/
+│   └── nomachine_setup.md    # Panduan Remote Access NoMachine (headless) & alur kerja patrol_ws
 ├── scripts/
 │   ├── run_docker.sh         # Build & jalankan kontainer (host net + hotplug /dev/input)
 │   └── setup_stm32_net.sh    # Set IP statis 192.168.0.28/24 (never-default yes)
@@ -168,6 +170,12 @@ Untuk menjalankan dan menguji langsung dari laptop ke STM32, lanjut ke **Bagian 
    - Klik **Run -> Debug** (ikon serangga) atau **Run -> Run** untuk mem-flash firmware ke MCU (konfigurasi `Patrol Debug` sudah mengaktifkan *Live Expressions*).
 
 > **Mengapa VS Code & STM32CubeIDE hanya dipasang di laptop?** STM32CubeIDE hanya tersedia resmi untuk arsitektur `amd64`/`x86_64` (tidak mendukung `arm64` Jetson), dan menjaga Jetson tetap *headless* murni menghemat RAM, daya baterai, serta sisa eMMC ~20 GB untuk runtime robot.
+
+---
+
+### C. Remote Access ke Jetson (NoMachine)
+
+Untuk mengakses desktop dan terminal NVIDIA Jetson secara *headless* (tanpa monitor HDMI) dari Laptop Linux melalui **USB Device Mode (`192.168.55.1`)** maupun **LAN/Wi-Fi**, lengkap dengan alur `git pull`, build/launch Docker `patrol_ws`, serta pemantauan GUI (`rviz2` / `rqt_graph`), lihat panduan terpisah di [docs/nomachine_setup.md](docs/nomachine_setup.md).
 
 ---
 
