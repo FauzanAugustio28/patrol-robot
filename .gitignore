@@ -45,3 +45,13 @@ Thumbs.db
 *.pem
 *.key
 .git-credentials
+
+# YOLOv11s model weights, TensorRT artifacts & Laptop venv
+models/*.pt
+models/*.onnx
+models/*.engine
+models/*.cache
+*.pt
+*.onnx
+*.engine
+.venv-yolo/

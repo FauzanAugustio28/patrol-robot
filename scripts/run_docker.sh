@@ -33,6 +33,35 @@ if [ -n "${RMW_IMPLEMENTATION:-}" ]; then
   DOCKER_ARGS+=(-e "RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION")
 fi
 
+# Jetson (L4T): auto-enable NVIDIA runtime & mount isolated host CUDA/TensorRT bridge
+EXTRA_LD_PATHS=()
+if [ -f /etc/nv_tegra_release ]; then
+  if [ -d /opt/trt-lib ]; then
+    DOCKER_ARGS+=(-v /opt/trt-lib:/opt/trt-lib:ro)
+    EXTRA_LD_PATHS+=(/opt/trt-lib)
+  fi
+  if [ -d /opt/trt-include ]; then
+    DOCKER_ARGS+=(-v /opt/trt-include:/opt/trt-include:ro)
+  fi
+  if [ -d /usr/local/cuda-11.4 ]; then
+    DOCKER_ARGS+=(-v /usr/local/cuda-11.4:/usr/local/cuda-11.4:ro)
+    EXTRA_LD_PATHS+=(/usr/local/cuda-11.4/lib64)
+  fi
+  if docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"'; then
+    DOCKER_ARGS+=(
+      --runtime nvidia
+      -e NVIDIA_VISIBLE_DEVICES=all
+      -e NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    )
+    EXTRA_LD_PATHS+=(/usr/lib/aarch64-linux-gnu/tegra)
+  fi
+fi
+
+if [ "${#EXTRA_LD_PATHS[@]}" -gt 0 ]; then
+  LD_JOINED="$(IFS=:; echo "${EXTRA_LD_PATHS[*]}")"
+  DOCKER_ARGS+=(-e "LD_LIBRARY_PATH=$LD_JOINED")
+fi
+
 if [ -t 0 ] && [ -t 1 ]; then
   DOCKER_ARGS+=(-it)
 elif [ -t 0 ]; then

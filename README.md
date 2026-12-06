@@ -69,15 +69,20 @@ patrol_ws/
 │   └── Dockerfile            # Image minimal ros:humble-ros-base (arm64 & amd64)
 ├── docs/
 │   └── nomachine_setup.md    # Panduan Remote Access NoMachine (headless) & alur kerja patrol_ws
+├── models/
+│   └── .gitkeep              # Penyimpanan lokal bobot YOLOv11s (.pt / .onnx / .engine, git-ignored)
 ├── scripts/
-│   ├── run_docker.sh         # Build & jalankan kontainer (host net + hotplug /dev/input)
-│   └── setup_stm32_net.sh    # Set IP statis 192.168.0.28/24 (never-default yes)
+│   ├── export_yolo11s.sh     # Export ONNX (Laptop) & compile/benchmark TensorRT FP16 (Jetson)
+│   ├── run_docker.sh         # Build & jalankan kontainer (host net, hotplug /dev/input, bridge GPU Jetson)
+│   ├── setup_stm32_net.sh    # Set IP statis 192.168.0.28/24 (never-default yes)
+│   └── yolo11s_detect.py     # Detektor objek standby YOLOv11s (on-demand, auto CUDA FP16 / CPU)
 ├── src/
 │   ├── patrol_bridge/        # Node bridge UDP <-> ROS 2, integrator, & launch file
 │   └── patrol_teleop/        # Node pembaca joystick Linux hotplug-safe -> /cmd_vel
 ├── firmware/
 │   ├── COLCON_IGNORE         # Agar colcon build selalu mengabaikan folder firmware
 │   └── PatrolSTM/            # Proyek STM32CubeIDE (STM32F407VGTX + W5500)
+├── requirements-yolo.txt     # Dependensi Python minimal YOLOv11s (khusus Laptop)
 ├── .gitattributes            # Tandai Drivers/ & Middlewares/ STM32 sebagai vendored
 └── .gitignore
 ```
@@ -450,3 +455,97 @@ ros2 service call /patrol/set_auto   std_srvs/srv/Trigger {}
 | Joystick tidak terbaca atau log `Akses ditolak` | Belum tercolok, user belum masuk grup `input` (native), atau kontainer tanpa cgroup rule | Cek `ls -l /dev/input/js*`; di native tambahkan `usermod -aG input $USER`; di Docker jalankan via `./scripts/run_docker.sh` (`--device-cgroup-rule='c 13:* rmw'`); cabut-pasang akan otomatis tersambung ulang |
 | `patrol/set_auto` berhasil dipanggil tapi `/patrol/mode` tetap `0` | Firmware menolak `AUTO` jika IMU belum `OK`, robot miring (`TILT`), atau mode `diag` aktif | Pantau `/patrol/flags` (`bit0=IMU_OK`, `bit5=TILT`, `bit3=DIAG`) |
 | `/integrator/state` berstatus `NO_DATA` atau `DEGRADED` | Normal saat GPS belum terpasang: `NO_DATA` bila belum ada sensor masuk; `DEGRADED` (`LOCAL_EKF`) bila IMU + encoder aktif dan menunggu fix GPS | Biarkan `LOCAL_EKF` aktif (EKF + TF `map->odom->base_link` sudah berjalan penuh), atau gunakan `use_integrator:=false` untuk mode manual paling ringan |
+
+---
+
+## 8. Object Detection (YOLOv11s)
+
+Object detection is designed as a **standby, on-demand module** that activates only when a camera is attached, keeping core locomotion (`patrol_bridge`, `patrol_teleop`) decoupled and the Jetson's 28 GB eMMC lean.
+
+### Deployment Architecture
+
+| Environment | Model Format | Inference Backend | Target Latency (640×640) | Use Case |
+| :--- | :--- | :--- | :--- | :--- |
+| **Laptop / Workstation** | `yolo11s.pt` / `.onnx` | PyTorch (CUDA FP16 / CPU) via `ultralytics` | ~4–15 ms (dGPU) / ~60–120 ms (CPU) | Rapid prototyping, training, webcam / video validation |
+| **Jetson AGX Xavier** | `yolo11s_fp16.engine` | TensorRT 8.5.2 FP16 (native host libs mounted into Docker) | **8–13 ms** (`30W ALL` / `MAXN`) | Production robot perception without PyTorch overhead |
+
+> **Why no PyTorch inside Jetson Docker?**
+> Installing PyTorch + Ultralytics inside `patrol-ros2:humble` consumes ~4–6 GB of eMMC and adds Python runtime overhead. Instead, the Jetson host provides minimal CUDA 11.4, cuDNN 8.6, and TensorRT 8.5.2 libraries mounted read-only (`/usr/local/cuda-11.4`, `/opt/trt-lib`, `/opt/trt-include`) via `scripts/run_docker.sh`. Model weights (`*.pt`, `*.onnx`, `*.engine`) are git-ignored and stored locally under `models/`.
+
+---
+
+### Option A — Setup & Run on Laptop (Quick Test / Development)
+
+**1. Install minimal Python dependencies** (use a virtual environment):
+```bash
+python3 -m venv .venv-yolo && source .venv-yolo/bin/activate
+pip install --upgrade pip
+pip install -r requirements-yolo.txt
+```
+
+**2. Run standby detection** (auto-selects CUDA FP16 if available, falls back to CPU):
+```bash
+# Default USB webcam (index 0)
+python3 scripts/yolo11s_detect.py --source 0
+
+# Stereolabs ZED camera via raw UVC (crops left stereo frame, no ZED SDK needed)
+python3 scripts/yolo11s_detect.py --source 0 --stereo-left
+
+# Headless mode (SSH / no display — logs detections at 1 Hz)
+python3 scripts/yolo11s_detect.py --source 0 --headless
+
+# Offline test with a video file
+python3 scripts/yolo11s_detect.py --source /path/to/sample.mp4
+```
+
+**Key CLI Options:**
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--model` | `yolo11s.pt` | Path to `.pt` or `.onnx` weights (auto-downloads `yolo11s.pt` on first run) |
+| `--source` | `0` | Camera index (`0`), `/dev/videoX`, RTSP URL, or video path |
+| `--imgsz` | `640` | Inference input size |
+| `--conf` / `--iou` | `0.45` / `0.45` | Confidence and NMS IoU thresholds |
+| `--device` | auto | Force `0` (CUDA GPU) or `cpu` |
+| `--stereo-left` | off | Crop left half of side-by-side stereo UVC streams (ZED cameras) |
+| `--headless` | auto | Disable OpenCV GUI (auto-enabled if `$DISPLAY` is unset) |
+
+Press `q` (GUI mode) or `Ctrl+C` (headless mode) to stop cleanly.
+
+---
+
+### Option B — Setup & Compile on Jetson AGX Xavier (TensorRT 8.5.2 FP16)
+
+**Host Prerequisites (L4T R35.4.1 / JetPack 5.1.2):**
+* Minimal host runtime installed: `cuda-cudart-11-4`, `libcublas-11-4`, `libcudnn8`, `libnvinfer8`, `libnvinfer-plugin8`, `libnvinfer-dev`, `libnvinfer-bin`, `libcudla-11-4`, and `nvidia-docker2`.
+* Isolated host GPU bridge mounted automatically by `scripts/run_docker.sh` (`/usr/local/cuda-11.4`, `/opt/trt-include`, `/opt/trt-lib`).
+
+**1. Export static ONNX on Laptop** (`opset=12` for TensorRT 8.5.2 compatibility):
+```bash
+./scripts/export_yolo11s.sh onnx yolo11s.pt
+scp models/yolo11s.onnx patrol@192.168.55.1:~/patrol_ws/models/
+```
+
+**2. Build TensorRT FP16 engine on Jetson host** (one-time build, ~2–5 min):
+```bash
+# Lock power mode & clocks so TensorRT profiles peak kernels
+sudo nvpmodel -m 0
+sudo jetson_clocks
+
+./scripts/export_yolo11s.sh engine
+```
+
+**3. Verify GPU inference latency (no camera required):**
+```bash
+./scripts/export_yolo11s.sh benchmark
+```
+Expected median **GPU Compute Time**: **8–13 ms** (~75–120 FPS peak). During patrol operation, throttle perception to **15–20 Hz** so >75% GPU headroom remains available for ZED depth and navigation.
+
+**4. Verify Docker GPU & TensorRT access inside `patrol-ros2:humble`:**
+```bash
+./scripts/run_docker.sh bash -c \
+  "ls /dev/nvhost-gpu /opt/trt-include/NvInfer.h /opt/trt-lib/libnvinfer.so.8 && \
+   (ldd /opt/trt-lib/libnvinfer.so.8 | grep 'not found' || echo 'OK: TensorRT ready in Docker')"
+```
+
+> **Note on `.engine` portability:** TensorRT engines are hardware- and version-specific. Always compile `yolo11s_fp16.engine` directly on the target Jetson AGX Xavier, and never run raw `trtexec` engines through the `ultralytics` Python wrapper (use a C++ TensorRT / ROS 2 perception node for `trtexec` engines).
