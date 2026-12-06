@@ -77,6 +77,7 @@ enum class SystemHealth : uint8_t { NO_DATA = 0, DEGRADED, OK };
 enum class LocalizationMode : uint8_t { NONE = 0, LOCAL_EKF, GLOBAL_EKF };
 enum class HeadingSource : uint8_t { NONE = 0, EKF, HEADING, IMU };
 enum class HdopSource : uint8_t { NONE = 0, TOPIC, COVARIANCE };
+enum class DatumStatus : uint8_t { UNINITIALIZED = 0, COLLECTING, LOCKED, LOCKED_FALLBACK };
 
 template<typename Enum, size_t N>
 inline const char * enumName(Enum val, const char * const (&names)[N]) noexcept
@@ -104,6 +105,11 @@ inline const char * hdopSourceName(HdopSource src) noexcept
   static constexpr const char * k[] = {"NONE", "TOPIC", "COVARIANCE"};
   return enumName(src, k);
 }
+inline const char * datumStatusName(DatumStatus st) noexcept
+{
+  static constexpr const char * k[] = {"UNINITIALIZED", "COLLECTING", "LOCKED", "LOCKED_FALLBACK"};
+  return enumName(st, k);
+}
 
 struct IntegratorConfig
 {
@@ -113,6 +119,12 @@ struct IntegratorConfig
   double gps_min_std_m = 1.5;          // realistic non-RTK 1-sigma floor (nominal 2-5 m accuracy)
   double gps_mahalanobis_gate = 16.0;  // 2-DOF chi^2 gate (~4 sigma) for multipath rejection
   int gps_resync_rejects = 5;          // consistent gated GPS fixes before blackout resync
+  // Multi-fix ENU auto-datum averaging for non-RTK GPS startup accuracy.
+  int datum_avg_samples = 8;           // N initial quality-filtered fixes to average (default 5-10)
+  double datum_avg_timeout_sec = 15.0; // timeout before locking fallback average of collected fixes
+  double datum_max_hdop = 3.0;         // stricter HDOP threshold during datum collection
+  int datum_min_satellites = 6;        // minimum satellites required when sat count is available
+  bool datum_require_satellites = false;  // if true, wait for /gps/satellites before accepting
   // Zero-velocity GPS freeze (ZUPT) with hysteresis and debounce against stationary non-RTK drift.
   bool zupt_enabled = true;
   double zupt_enter_vx_mps = 0.03;
@@ -126,7 +138,7 @@ struct IntegratorConfig
   double default_imu_yaw_var = 0.02, default_imu_gz_var = 0.005;
   double default_odom_vx_var = 0.02, default_odom_wz_var = 0.25;
   bool use_internal_ekf = true, heading_in_degrees = true, has_fixed_datum = false;
-  double datum_lat_deg = 0.0, datum_lon_deg = 0.0;
+  double datum_lat_deg = 0.0, datum_lon_deg = 0.0, datum_alt_m = 0.0;
   Ekf2DConfig ekf_cfg{};
 
   bool isValid() const noexcept
@@ -134,9 +146,12 @@ struct IntegratorConfig
     return allPositive({
         gps_timeout_sec, imu_timeout_sec, ekf_timeout_sec, odom_timeout_sec, max_hdop,
         gps_hdop_scale_m, gps_min_std_m, gps_mahalanobis_gate,
+        datum_avg_timeout_sec, datum_max_hdop,
         zupt_enter_vx_mps, zupt_enter_wz_rad_s, zupt_exit_vx_mps, zupt_exit_wz_rad_s,
         imu_yaw_gate_rad,
         default_imu_yaw_var, default_imu_gz_var, default_odom_vx_var, default_odom_wz_var}) &&
+           datum_avg_samples >= 1 && datum_min_satellites >= 0 &&
+           std::isfinite(datum_alt_m) &&
            std::isfinite(zupt_enter_debounce_sec) && zupt_enter_debounce_sec >= 0.0 &&
            std::isfinite(zupt_exit_debounce_sec) && zupt_exit_debounce_sec >= 0.0 &&
            zupt_exit_vx_mps >= zupt_enter_vx_mps && zupt_exit_wz_rad_s >= zupt_enter_wz_rad_s &&
@@ -149,7 +164,11 @@ struct GpsState
 {
   bool valid = false, fix_ok = false, hdop_ok = false, datum_ready = false, fused = false;
   bool zupt_frozen = false;
-  double lat = 0.0, lon = 0.0, hdop = -1.0;
+  int satellites = -1;
+  int datum_samples = 0;
+  int datum_target_samples = 1;
+  DatumStatus datum_status = DatumStatus::UNINITIALIZED;
+  double lat = 0.0, lon = 0.0, alt = 0.0, hdop = -1.0;
   double x = 0.0, y = 0.0, var_x = 0.0, var_y = 0.0, sigma_m = 0.0;
   HdopSource hdop_source = HdopSource::NONE;
 };
@@ -192,20 +211,30 @@ public:
   : cfg_(cfg), gps_timeout_ns_(secToNs(cfg.gps_timeout_sec)),
     imu_timeout_ns_(secToNs(cfg.imu_timeout_sec)), ekf_timeout_ns_(secToNs(cfg.ekf_timeout_sec)),
     odom_timeout_ns_(secToNs(cfg.odom_timeout_sec)),
+    datum_avg_timeout_ns_(secToNs(cfg.datum_avg_timeout_sec)),
     zupt_enter_debounce_ns_(secToNs(cfg.zupt_enter_debounce_sec)),
     zupt_exit_debounce_ns_(secToNs(cfg.zupt_exit_debounce_sec)),
     ekf_odom_(cfg.ekf_cfg), ekf_map_(cfg.ekf_cfg)
   {
-    if (cfg_.has_fixed_datum) {anchorDatum(cfg_.datum_lat_deg, cfg_.datum_lon_deg, 0.0, 0.0);}
+    if (cfg_.has_fixed_datum) {
+      anchorDatum(
+        cfg_.datum_lat_deg, cfg_.datum_lon_deg, cfg_.datum_alt_m,
+        0.0, 0.0, DatumStatus::LOCKED, 1);
+    }
   }
 
   bool onGpsFix(
     double lat_deg, double lon_deg, int8_t fix_status, int8_t min_valid_status,
-    uint8_t cov_type, uint8_t unknown_cov_type, double cov_e_m2, double cov_n_m2, int64_t stamp_ns)
+    uint8_t cov_type, uint8_t unknown_cov_type, double cov_e_m2, double cov_n_m2,
+    int64_t stamp_ns, double alt_m = 0.0)
   {
     const bool fix_ok = isValidLatLon(lat_deg, lon_deg) && fix_status >= min_valid_status;
     GpsFixSample sample{};
-    if (fix_ok) {sample.lat_deg = cleanZero(lat_deg); sample.lon_deg = cleanZero(lon_deg);}
+    if (fix_ok) {
+      sample.lat_deg = cleanZero(lat_deg);
+      sample.lon_deg = cleanZero(lon_deg);
+      sample.alt_m = std::isfinite(alt_m) ? cleanZero(alt_m) : 0.0;
+    }
     if (cov_type != unknown_cov_type && allPositive({cov_e_m2, cov_n_m2})) {
       const double est_hdop = std::sqrt(0.5 * (cov_e_m2 + cov_n_m2)) / cfg_.gps_hdop_scale_m;
       if (std::isfinite(est_hdop) && est_hdop > 0.0) {
@@ -224,6 +253,13 @@ public:
   {
     const bool ok = std::isfinite(hdop) && hdop > 0.0;
     gps_hdop_.store(ok ? cleanZero(hdop) : -1.0, ok, stamp_ns);
+    return ok;
+  }
+
+  bool onGpsSatellites(int sat_count, int64_t stamp_ns)
+  {
+    const bool ok = sat_count >= 0;
+    gps_sats_.store(ok ? sat_count : -1, ok, stamp_ns);
     return ok;
   }
 
@@ -328,6 +364,10 @@ public:
   bool datumReady() const noexcept {return datum_ready_;}
   double datumLat() const noexcept {return datum_lat_deg_;}
   double datumLon() const noexcept {return datum_lon_deg_;}
+  double datumAlt() const noexcept {return datum_alt_m_;}
+  DatumStatus datumStatus() const noexcept {return datum_status_;}
+  int datumUsedSamples() const noexcept {return datum_used_samples_;}
+  int datumTargetSamples() const noexcept {return cfg_.datum_avg_samples;}
 
 private:
   static constexpr double kMinMeasVar = 1e-4, kImuClusterTolRad = 0.25;
@@ -335,8 +375,46 @@ private:
 
   struct GpsFixSample
   {
-    double lat_deg = 0.0, lon_deg = 0.0, cov_hdop = -1.0, cov_e_m2 = 0.0, cov_n_m2 = 0.0;
+    double lat_deg = 0.0, lon_deg = 0.0, alt_m = 0.0;
+    double cov_hdop = -1.0, cov_e_m2 = 0.0, cov_n_m2 = 0.0;
     bool cov_hdop_ok = false;
+  };
+
+  struct DatumAccumulator
+  {
+    int count = 0;
+    double ref_lon_deg = 0.0;
+    double sum_lat_deg = 0.0, sum_dlon_deg = 0.0, sum_alt_m = 0.0;
+    double sum_ekf_x_m = 0.0, sum_ekf_y_m = 0.0;
+
+    void add(double lat, double lon, double alt, double ekf_x, double ekf_y) noexcept
+    {
+      if (count == 0) {ref_lon_deg = lon;}
+      double dlon = lon - ref_lon_deg;
+      if (dlon > 180.0) {dlon -= 360.0;}
+      if (dlon < -180.0) {dlon += 360.0;}
+      sum_lat_deg += lat;
+      sum_dlon_deg += dlon;
+      sum_alt_m += alt;
+      sum_ekf_x_m += ekf_x;
+      sum_ekf_y_m += ekf_y;
+      ++count;
+    }
+
+    void mean(
+      double & lat, double & lon, double & alt,
+      double & ekf_x, double & ekf_y) const noexcept
+    {
+      const double inv = 1.0 / static_cast<double>(count);
+      lat = cleanZero(sum_lat_deg * inv);
+      double avg_lon = ref_lon_deg + sum_dlon_deg * inv;
+      if (avg_lon > 180.0) {avg_lon -= 360.0;}
+      if (avg_lon < -180.0) {avg_lon += 360.0;}
+      lon = cleanZero(avg_lon);
+      alt = cleanZero(sum_alt_m * inv);
+      ekf_x = cleanZero(sum_ekf_x_m * inv);
+      ekf_y = cleanZero(sum_ekf_y_m * inv);
+    }
   };
 
   template<typename T>
@@ -407,7 +485,14 @@ private:
     fix_fresh = gps_fix_.isFresh(now_ns, gps_timeout_ns_);
     hdop_fresh = gps_hdop_.isFresh(now_ns, gps_timeout_ns_);
     gps.fix_ok = fix_fresh && gps_fix_.valid;
-    if (gps.fix_ok) {gps.lat = gps_fix_.data.lat_deg; gps.lon = gps_fix_.data.lon_deg;}
+    if (gps.fix_ok) {
+      gps.lat = gps_fix_.data.lat_deg;
+      gps.lon = gps_fix_.data.lon_deg;
+      gps.alt = gps_fix_.data.alt_m;
+    }
+    if (gps_sats_.isFresh(now_ns, gps_timeout_ns_) && gps_sats_.valid) {
+      gps.satellites = gps_sats_.data;
+    }
 
     const double min_var = cfg_.gps_min_std_m * cfg_.gps_min_std_m;
     if (hdop_fresh && gps_hdop_.valid) {
@@ -454,12 +539,20 @@ private:
       gps_pending_ = false;
       processValidGps(out.gps, gps_fix_.last_ns);
       out.gps_updated = out.gps.fused && !zupt_frozen_;
+    } else if (!datum_ready_ && datum_collecting_ &&
+      (now_ns - datum_collect_start_ns_) >= datum_avg_timeout_ns_)
+    {
+      finalizeDatumOnTimeout(out.gps, now_ns);
+      out.gps_updated = out.gps.fused && !zupt_frozen_;
     } else if (out.gps.valid && datum_ready_) {
       populateGpsEnu(out.gps);
       const int64_t age = now_ns - last_gps_fused_ns_;
       out.gps.fused = has_gps_fused_ && last_gps_accepted_ && age >= 0 && age <= gps_timeout_ns_;
     }
     out.gps.datum_ready = datum_ready_;
+    out.gps.datum_status = datum_status_;
+    out.gps.datum_samples = datum_ready_ ? datum_used_samples_ : datum_strict_.count;
+    out.gps.datum_target_samples = cfg_.datum_avg_samples;
     out.gps.zupt_frozen = zupt_frozen_;
 
     const bool ekf_fresh = ekf_active_ && (motion_fresh || (out.gps.valid && out.gps.fused));
@@ -486,16 +579,28 @@ private:
     if (out.gps.valid && gps_pending_) {
       gps_pending_ = false;
       if (!datum_ready_) {
-        anchorDatum(
-          out.gps.lat, out.gps.lon, out.ekf.valid ? out.ekf.x : 0.0,
-          out.ekf.valid ? out.ekf.y : 0.0);
+        accumulateAutoDatum(
+          out.gps, gps_fix_.last_ns,
+          out.ekf.valid ? out.ekf.x : 0.0, out.ekf.valid ? out.ekf.y : 0.0);
       }
-      populateGpsEnu(out.gps);
-      out.gps.fused = out.gps_updated = true;
+      if (datum_ready_) {
+        populateGpsEnu(out.gps);
+        out.gps.fused = out.gps_updated = true;
+      }
+    } else if (!datum_ready_ && datum_collecting_ &&
+      (now_ns - datum_collect_start_ns_) >= datum_avg_timeout_ns_)
+    {
+      if (lockDatumFromAccumulators(DatumStatus::LOCKED_FALLBACK) && out.gps.valid) {
+        populateGpsEnu(out.gps);
+        out.gps.fused = out.gps_updated = true;
+      }
     } else if (out.gps.valid && datum_ready_) {
       populateGpsEnu(out.gps);
     }
     out.gps.datum_ready = datum_ready_;
+    out.gps.datum_status = datum_status_;
+    out.gps.datum_samples = datum_ready_ ? datum_used_samples_ : datum_strict_.count;
+    out.gps.datum_target_samples = cfg_.datum_avg_samples;
     if (out.ekf.valid) {
       out.localization_mode =
         out.gps.valid ? LocalizationMode::GLOBAL_EKF : LocalizationMode::LOCAL_EKF;
@@ -593,13 +698,75 @@ private:
     }
   }
 
-  void anchorDatum(double lat_deg, double lon_deg, double cur_x_m, double cur_y_m) noexcept
+  void anchorDatum(
+    double lat_deg, double lon_deg, double alt_m,
+    double cur_x_m, double cur_y_m, DatumStatus status, int used_samples) noexcept
   {
     datum_ready_ = true;
+    datum_collecting_ = false;
+    datum_status_ = status;
+    datum_used_samples_ = used_samples;
     datum_lat_deg_ = lat_deg;
     datum_lon_deg_ = lon_deg;
+    datum_alt_m_ = alt_m;
     origin_x_m_ = cur_x_m;
     origin_y_m_ = cur_y_m;
+  }
+
+  bool passesDatumQuality(const GpsState & gps) const noexcept
+  {
+    if (!gps.valid || gps.hdop <= 0.0 || gps.hdop > cfg_.datum_max_hdop) {
+      return false;
+    }
+    if (gps.satellites >= 0) {
+      return gps.satellites >= cfg_.datum_min_satellites;
+    }
+    return !cfg_.datum_require_satellites;
+  }
+
+  bool lockDatumFromAccumulators(DatumStatus status) noexcept
+  {
+    const DatumAccumulator * src =
+      (datum_strict_.count > 0) ? &datum_strict_ :
+      ((datum_fallback_.count > 0) ? &datum_fallback_ : nullptr);
+    if (src == nullptr) {return false;}
+    double lat = 0.0, lon = 0.0, alt = 0.0, ex = 0.0, ey = 0.0;
+    src->mean(lat, lon, alt, ex, ey);
+    anchorDatum(lat, lon, alt, ex, ey, status, src->count);
+    return true;
+  }
+
+  bool accumulateAutoDatum(
+    const GpsState & gps, int64_t stamp_ns, double cur_x_m, double cur_y_m) noexcept
+  {
+    if (!datum_collecting_) {
+      datum_collecting_ = true;
+      datum_collect_start_ns_ = stamp_ns;
+      datum_status_ = DatumStatus::COLLECTING;
+    }
+    datum_fallback_.add(gps.lat, gps.lon, gps.alt, cur_x_m, cur_y_m);
+    if (passesDatumQuality(gps)) {
+      datum_strict_.add(gps.lat, gps.lon, gps.alt, cur_x_m, cur_y_m);
+    }
+    if (datum_strict_.count >= cfg_.datum_avg_samples) {
+      return lockDatumFromAccumulators(DatumStatus::LOCKED);
+    }
+    if ((stamp_ns - datum_collect_start_ns_) >= datum_avg_timeout_ns_) {
+      return lockDatumFromAccumulators(DatumStatus::LOCKED_FALLBACK);
+    }
+    return false;
+  }
+
+  void finalizeDatumOnTimeout(GpsState & gps, int64_t now_ns) noexcept
+  {
+    if (!lockDatumFromAccumulators(DatumStatus::LOCKED_FALLBACK)) {return;}
+    gps_initialized_ = true;
+    if (gps.valid) {
+      populateGpsEnu(gps);
+      if (ekf_map_.updatePosition2D(gps.x, gps.y, gps.var_x, gps.var_y)) {
+        markGpsFused(gps, now_ns);
+      }
+    }
   }
 
   void populateGpsEnu(GpsState & gps) const noexcept
@@ -624,8 +791,10 @@ private:
     if (!advanceEkf(stamp_ns, gps_timeout_ns_)) {return;}
 
     if (!datum_ready_) {
-      // Zero-jump auto-datum: align first valid GPS fix to current map pose.
-      anchorDatum(gps.lat, gps.lon, ekf_map_.x(), ekf_map_.y());
+      // Multi-fix auto-datum averaging: collect N quality-filtered fixes before locking ENU origin.
+      if (!accumulateAutoDatum(gps, stamp_ns, ekf_map_.x(), ekf_map_.y())) {
+        return;
+      }
       gps_initialized_ = true;
       populateGpsEnu(gps);
       if (ekf_map_.updatePosition2D(gps.x, gps.y, gps.var_x, gps.var_y)) {
@@ -674,9 +843,11 @@ private:
 
   IntegratorConfig cfg_;
   int64_t gps_timeout_ns_, imu_timeout_ns_, ekf_timeout_ns_, odom_timeout_ns_;
+  int64_t datum_avg_timeout_ns_;
   int64_t zupt_enter_debounce_ns_, zupt_exit_debounce_ns_;
   TimedSample<GpsFixSample> gps_fix_;
   TimedSample<double> gps_hdop_{false, false, 0, -1.0};
+  TimedSample<int> gps_sats_{false, false, 0, -1};
   TimedSample<ImuState> imu_;
   TimedSample<HeadingState> heading_;
   TimedSample<EkfState> ekf_;
@@ -688,9 +859,15 @@ private:
   int imu_yaw_rejects_ = 0;
   double last_rej_yaw_rad_ = 0.0;
 
-  bool datum_ready_ = false, gps_initialized_ = false, gps_pending_ = false;
+  bool datum_ready_ = false, datum_collecting_ = false, gps_initialized_ = false,
+    gps_pending_ = false;
   bool has_gps_fused_ = false, last_gps_accepted_ = false;
-  double datum_lat_deg_ = 0.0, datum_lon_deg_ = 0.0, origin_x_m_ = 0.0, origin_y_m_ = 0.0;
+  DatumStatus datum_status_ = DatumStatus::UNINITIALIZED;
+  int datum_used_samples_ = 0;
+  int64_t datum_collect_start_ns_ = 0;
+  DatumAccumulator datum_strict_{}, datum_fallback_{};
+  double datum_lat_deg_ = 0.0, datum_lon_deg_ = 0.0, datum_alt_m_ = 0.0;
+  double origin_x_m_ = 0.0, origin_y_m_ = 0.0;
   int64_t last_gps_fused_ns_ = 0;
   int gps_rejects_ = 0;
   double last_rej_gps_x_m_ = 0.0, last_rej_gps_y_m_ = 0.0;

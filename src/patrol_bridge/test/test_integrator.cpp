@@ -12,6 +12,7 @@
 namespace
 {
 
+using patrol_bridge::DatumStatus;
 using patrol_bridge::Ekf2D;
 using patrol_bridge::HeadingSource;
 using patrol_bridge::HdopSource;
@@ -38,10 +39,13 @@ bool feedOdom(PatrolIntegrator & i, double vx, double wz, int64_t t)
   return i.onOdom(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, vx, wz, t, 0.02, 0.25);
 }
 
-void feedGps(PatrolIntegrator & i, double lat, double lon, double hdop, int64_t t)
+void feedGps(
+  PatrolIntegrator & i, double lat, double lon, double hdop, int64_t t,
+  double alt = 0.0, int sats = -1)
 {
-  i.onGpsFix(lat, lon, 0, 0, 0, 0, 0.0, 0.0, t);
+  i.onGpsFix(lat, lon, 0, 0, 0, 0, 0.0, 0.0, t, alt);
   i.onGpsHdop(hdop, t);
+  if (sats >= 0) {i.onGpsSatellites(sats, t);}
 }
 
 void runMotion(PatrolIntegrator & integ, double yaw, double vx, int64_t & t, int steps)
@@ -110,7 +114,9 @@ TEST(IntegratorTest, GpsStrictGatingRejectsBadData)
 
 TEST(IntegratorTest, GpsFirstFixZeroJumpAndSingleConsumption)
 {
-  PatrolIntegrator integ;
+  IntegratorConfig cfg;
+  cfg.datum_avg_samples = 1;  // Isolate single-fix zero-jump behavior
+  PatrolIntegrator integ(cfg);
   int64_t t = 1 * kSec;
   runMotion(integ, kPi * 0.5, 0.5, t, 200);  // 5 m North before GPS
   const auto before_gps = integ.step(t);
@@ -137,7 +143,9 @@ TEST(IntegratorTest, GpsFirstFixZeroJumpAndSingleConsumption)
 
 TEST(IntegratorTest, GpsFusionCorrectsDriftAndTfComposesExactly)
 {
-  PatrolIntegrator integ;
+  IntegratorConfig cfg;
+  cfg.datum_avg_samples = 1;  // Immediate datum lock for drift-correction test
+  PatrolIntegrator integ(cfg);
   const double north = kPi * 0.5;
   int64_t t = 1 * kSec;
   feedImu(integ, north, 0.0, t);
@@ -170,7 +178,9 @@ TEST(IntegratorTest, GpsFusionCorrectsDriftAndTfComposesExactly)
 
 TEST(IntegratorTest, GpsMultipathSpikeRejectedAndDropoutFallsBack)
 {
-  PatrolIntegrator integ;
+  IntegratorConfig cfg;
+  cfg.datum_avg_samples = 1;
+  PatrolIntegrator integ(cfg);
   int64_t t = 1 * kSec;
   feedImu(integ, 0.0, 0.0, t);
   feedOdom(integ, 0.0, 0.0, t);
@@ -254,6 +264,7 @@ TEST(IntegratorTest, CovarianceFallbackAndFixedDatumEnuAccuracy)
 TEST(IntegratorTest, GpsConsistentResyncVsRandomMultipath)
 {
   IntegratorConfig cfg;
+  cfg.datum_avg_samples = 1;
   cfg.zupt_enabled = false;  // Isolate blackout-resync logic at zero velocity
   PatrolIntegrator integ(cfg);
   int64_t t = 1 * kSec;
@@ -320,7 +331,9 @@ TEST(IntegratorTest, CurvedTrajectoryLongRunCovarianceHealthy)
 
 TEST(IntegratorTest, ZuptFreezesGpsAndZeroesStationaryProcessNoiseWithoutJump)
 {
-  PatrolIntegrator integ;
+  IntegratorConfig cfg;
+  cfg.datum_avg_samples = 1;  // Immediate lock before testing ZUPT transitions
+  PatrolIntegrator integ(cfg);
   const double north = kPi * 0.5;
   int64_t t = 1 * kSec;
 
@@ -384,6 +397,86 @@ TEST(IntegratorTest, ZuptFreezesGpsAndZeroesStationaryProcessNoiseWithoutJump)
   EXPECT_FALSE(ws.gps.zupt_frozen);
   EXPECT_NEAR(ws.map_to_odom.x, frozen_tf.x, 0.05);
   EXPECT_NEAR(ws.map_to_odom.y, frozen_tf.y, 0.05);
+}
+
+TEST(IntegratorTest, MultiFixDatumAveragesLatLonAltAndRejectsLowQualityFixes)
+{
+  IntegratorConfig cfg;
+  cfg.datum_avg_samples = 5;
+  cfg.datum_max_hdop = 2.5;
+  cfg.datum_min_satellites = 6;
+  PatrolIntegrator integ(cfg);
+  int64_t t = 1 * kSec;
+
+  // Low satellite count (< 6) and high HDOP (> 2.5) must NOT increment strict sample count.
+  feedImu(integ, 0.0, 0.0, t);
+  feedOdom(integ, 0.0, 0.0, t);
+  feedGps(integ, kRefLat + 0.01, kRefLon + 0.01, 1.2, t, 500.0, 4);
+  auto ws = integ.step(t);
+  EXPECT_FALSE(ws.gps.datum_ready);
+  EXPECT_EQ(ws.gps.datum_status, DatumStatus::COLLECTING);
+  EXPECT_EQ(ws.gps.datum_samples, 0);
+
+  t += 500 * kMs;
+  feedGps(integ, kRefLat + 0.01, kRefLon + 0.01, 3.5, t, 500.0, 9);
+  ws = integ.step(t);
+  EXPECT_FALSE(ws.gps.datum_ready);
+  EXPECT_EQ(ws.gps.datum_samples, 0);
+
+  // Feed 5 qualifying fixes symmetrically around (kRefLat, kRefLon, alt=20.0 m).
+  const double d_lat[] = {-2e-5, -1e-5, 0.0, 1e-5, 2e-5};
+  const double d_lon[] = {2e-5, 1e-5, 0.0, -1e-5, -2e-5};
+  const double alts[] = {18.0, 19.0, 20.0, 21.0, 22.0};
+  for (int i = 0; i < 5; ++i) {
+    t += 500 * kMs;
+    feedImu(integ, 0.0, 0.0, t);
+    feedOdom(integ, 0.0, 0.0, t);
+    feedGps(integ, kRefLat + d_lat[i], kRefLon + d_lon[i], 1.2, t, alts[i], 8);
+    ws = integ.step(t);
+    if (i < 4) {
+      EXPECT_FALSE(ws.gps.datum_ready);
+      EXPECT_EQ(ws.gps.datum_samples, i + 1);
+    }
+  }
+  EXPECT_TRUE(ws.gps.datum_ready && ws.gps.fused);
+  EXPECT_EQ(ws.gps.datum_status, DatumStatus::LOCKED);
+  EXPECT_EQ(integ.datumUsedSamples(), 5);
+  EXPECT_NEAR(integ.datumLat(), kRefLat, 1e-9);
+  EXPECT_NEAR(integ.datumLon(), kRefLon, 1e-9);
+  EXPECT_NEAR(integ.datumAlt(), 20.0, 1e-6);
+}
+
+TEST(IntegratorTest, MultiFixDatumTimeoutLocksFallbackAverage)
+{
+  IntegratorConfig cfg;
+  cfg.datum_avg_samples = 8;
+  cfg.datum_avg_timeout_sec = 3.0;
+  PatrolIntegrator integ(cfg);
+  int64_t t = 1 * kSec;
+
+  // Only 2 qualifying fixes arrive before GPS goes quiet until timeout expires.
+  feedImu(integ, 0.0, 0.0, t);
+  feedOdom(integ, 0.0, 0.0, t);
+  feedGps(integ, kRefLat, kRefLon, 1.5, t, 10.0, 7);
+  EXPECT_FALSE(integ.step(t).gps.datum_ready);
+
+  t += 1 * kSec;
+  feedImu(integ, 0.0, 0.0, t);
+  feedOdom(integ, 0.0, 0.0, t);
+  feedGps(integ, kRefLat + 2e-5, kRefLon + 4e-5, 1.5, t, 14.0, 7);
+  EXPECT_FALSE(integ.step(t).gps.datum_ready);
+
+  // Advance past 3.0 s timeout from first sample -> locks fallback average of the 2 fixes.
+  t += 2100 * kMs;
+  feedImu(integ, 0.0, 0.0, t);
+  feedOdom(integ, 0.0, 0.0, t);
+  const auto ws = integ.step(t);
+  EXPECT_TRUE(ws.gps.datum_ready);
+  EXPECT_EQ(ws.gps.datum_status, DatumStatus::LOCKED_FALLBACK);
+  EXPECT_EQ(integ.datumUsedSamples(), 2);
+  EXPECT_NEAR(integ.datumLat(), kRefLat + 1e-5, 1e-9);
+  EXPECT_NEAR(integ.datumLon(), kRefLon + 2e-5, 1e-9);
+  EXPECT_NEAR(integ.datumAlt(), 12.0, 1e-6);
 }
 
 }  // namespace
