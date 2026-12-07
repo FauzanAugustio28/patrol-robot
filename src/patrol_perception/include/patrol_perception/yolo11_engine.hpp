@@ -16,7 +16,16 @@ struct Detection
   int class_id = -1;
   std::string label;
   float confidence = 0.0f;
-  cv::Rect box;  // Clamped [x, y, w, h] in original frame coordinates
+  int x1 = 0;
+  int y1 = 0;
+  int x2 = 0;
+  int y2 = 0;
+  int x_center = 0;
+  int y_center = 0;
+  int width = 0;
+  int height = 0;
+
+  cv::Rect rect() const noexcept {return {x1, y1, width, height};}
 };
 
 struct EngineConfig
@@ -51,8 +60,10 @@ public:
   std::vector<Detection> detect(const cv::Mat & bgr_frame, double & infer_ms);
 
   std::string backendName() const;
+  int numClasses() const noexcept {return num_classes_;}
   const EngineConfig & config() const noexcept {return cfg_;}
 
+  static std::string classLabel(int class_id);
   static const char * cocoClassName(int class_id) noexcept;
   static std::string compiledBackendsSummary();
   static bool hasTensorRtSupport() noexcept;
@@ -68,11 +79,12 @@ private:
 
   LetterboxMeta preprocess(const cv::Mat & bgr_frame);
   std::vector<Detection> postprocess(
-    const float * output, int out_rows, int out_cols,
+    const float * output, size_t output_size, int out_rows, int out_cols,
     int frame_w, int frame_h, const LetterboxMeta & lb);
 
   EngineConfig cfg_;
   std::unique_ptr<InferenceBackend> backend_;
+  int num_classes_ = 0;
 
   // Pre-allocated buffers to avoid per-frame heap allocations in the hot loop.
   cv::Mat letterbox_buf_;

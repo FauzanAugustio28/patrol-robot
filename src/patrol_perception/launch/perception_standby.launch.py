@@ -19,11 +19,12 @@ def generate_launch_description():
         arg('conf_thresh', '0.45', 'Ambang confidence deteksi (0.0..1.0)'),
         arg('iou_thresh', '0.45', 'Ambang IoU untuk NMS (0.0..1.0)'),
         arg('max_fps', '15.0', 'Batas FPS maksimum untuk menjaga headroom GPU/CPU'),
-        arg('use_direct_camera', 'false', 'Input kamera langsung (true) atau topik ROS (false)'),
+        arg('use_direct_camera', 'true', 'Kamera USB UVC langsung (true) atau topik ROS (false)'),
         arg('camera_source', '0', 'Sumber kamera: indeks (0), /dev/videoX, RTSP, atau video'),
+        arg('camera_width', '640', 'Lebar resolusi capture kamera V4L2/UVC (piksel)'),
+        arg('camera_height', '480', 'Tinggi resolusi capture kamera V4L2/UVC (piksel)'),
+        arg('camera_fps', '30.0', 'Target FPS capture kamera V4L2/UVC'),
         arg('image_topic', '/camera/image_raw', 'Topik gambar ROS (use_direct_camera:=false)'),
-        arg('stereo_left', 'false', 'Potong sisi kiri frame (UVC stereo ZED tanpa ZED SDK)'),
-        arg('depth_enabled', 'false', 'Aktifkan fusi depth map ZED (median ROI 30% tengah)'),
         arg('show_gui', 'false', 'Tampilkan jendela OpenCV (nonaktif otomatis jika headless)'),
     ]
 
@@ -41,9 +42,10 @@ def generate_launch_description():
             'max_fps': param('max_fps', float),
             'use_direct_camera': param('use_direct_camera', bool),
             'camera_source': LaunchConfiguration('camera_source'),
+            'camera_width': param('camera_width', int),
+            'camera_height': param('camera_height', int),
+            'camera_fps': param('camera_fps', float),
             'image_topic': LaunchConfiguration('image_topic'),
-            'stereo_left': param('stereo_left', bool),
-            'depth_enabled': param('depth_enabled', bool),
             'show_gui': param('show_gui', bool),
         }],
     )

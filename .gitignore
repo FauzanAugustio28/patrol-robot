@@ -46,12 +46,22 @@ Thumbs.db
 *.key
 .git-credentials
 
+# Datasets & training outputs
+dataset/
+datasets/
+runs/
+
 # YOLOv11s model weights, TensorRT artifacts & Laptop venv
 models/*.pt
 models/*.onnx
 models/*.engine
+models/*.trt
+models/*.plan
 models/*.cache
 *.pt
 *.onnx
 *.engine
+*.trt
+*.plan
+*.cache
 .venv-yolo/

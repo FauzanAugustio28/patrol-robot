@@ -33,16 +33,34 @@ if [ -n "${RMW_IMPLEMENTATION:-}" ]; then
   DOCKER_ARGS+=(-e "RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION")
 fi
 
-# Optional V4L2 camera & USB-serial GPS passthrough when attached
+# Optional V4L2 USB UVC camera & USB-serial GPS passthrough when attached
+DOCKER_ARGS+=(--device-cgroup-rule='c 81:* rmw')
 for dev in /dev/video* /dev/ttyACM* /dev/ttyUSB*; do
   if [ -c "$dev" ]; then
     DOCKER_ARGS+=(--device "$dev:$dev")
   fi
 done
 
-# Jetson (L4T): auto-enable NVIDIA runtime & mount isolated host CUDA/TensorRT bridge
+# Auto X11 GUI forwarding when DISPLAY & X11 socket are available (headless-safe)
+if [ -n "${DISPLAY:-}" ] && [ -d /tmp/.X11-unix ]; then
+  if command -v xhost >/dev/null 2>&1; then
+    xhost +local:docker >/dev/null 2>&1 || true
+  fi
+  DOCKER_ARGS+=(
+    -e "DISPLAY=$DISPLAY"
+    -e QT_X11_NO_MITSHM=1
+    -v /tmp/.X11-unix:/tmp/.X11-unix:rw
+  )
+  if [ -n "${XAUTHORITY:-}" ] && [ -f "$XAUTHORITY" ]; then
+    DOCKER_ARGS+=(-e "XAUTHORITY=$XAUTHORITY" -v "$XAUTHORITY:$XAUTHORITY:ro")
+  fi
+fi
+
+# Auto-detect architecture (Jetson aarch64 vs Laptop x86_64) for GPU runtime & library mounts
+ARCH="$(uname -m)"
 EXTRA_LD_PATHS=()
-if [ -f /etc/nv_tegra_release ]; then
+
+if [ "$ARCH" = "aarch64" ] || [ -f /etc/nv_tegra_release ]; then
   if [ -d /opt/trt-lib ]; then
     DOCKER_ARGS+=(-v /opt/trt-lib:/opt/trt-lib:ro)
     EXTRA_LD_PATHS+=(/opt/trt-lib)
@@ -53,6 +71,9 @@ if [ -f /etc/nv_tegra_release ]; then
   if [ -d /usr/local/cuda-11.4 ]; then
     DOCKER_ARGS+=(-v /usr/local/cuda-11.4:/usr/local/cuda-11.4:ro)
     EXTRA_LD_PATHS+=(/usr/local/cuda-11.4/lib64)
+  elif [ -d /usr/local/cuda ]; then
+    DOCKER_ARGS+=(-v /usr/local/cuda:/usr/local/cuda:ro)
+    EXTRA_LD_PATHS+=(/usr/local/cuda/lib64)
   fi
   if docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"'; then
     DOCKER_ARGS+=(
@@ -62,9 +83,27 @@ if [ -f /etc/nv_tegra_release ]; then
     )
     EXTRA_LD_PATHS+=(/usr/lib/aarch64-linux-gnu/tegra)
   fi
+elif [ "$ARCH" = "x86_64" ]; then
+  if [ "${PATROL_DOCKER_GPU:-auto}" != "0" ] && [ -e /dev/nvidia0 ] && \
+     (docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"' || \
+      command -v nvidia-container-runtime >/dev/null 2>&1 || \
+      command -v nvidia-ctk >/dev/null 2>&1); then
+    DOCKER_ARGS+=(
+      --gpus all
+      -e NVIDIA_VISIBLE_DEVICES=all
+      -e NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    )
+  fi
+  if [ -d /opt/trt-lib ]; then
+    DOCKER_ARGS+=(-v /opt/trt-lib:/opt/trt-lib:ro)
+    EXTRA_LD_PATHS+=(/opt/trt-lib)
+  fi
+  if [ -d /opt/trt-include ]; then
+    DOCKER_ARGS+=(-v /opt/trt-include:/opt/trt-include:ro)
+  fi
 fi
 
-# Optional host ONNX Runtime C++ prebuilt mount (useful for Laptop Docker testing)
+# Optional host ONNX Runtime C++ prebuilt mount (Laptop / Docker)
 if [ -d /opt/onnxruntime ]; then
   DOCKER_ARGS+=(-v /opt/onnxruntime:/opt/onnxruntime:ro)
   if [ -d /opt/onnxruntime/lib ]; then

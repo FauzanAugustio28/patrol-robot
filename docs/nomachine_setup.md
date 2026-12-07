@@ -163,7 +163,7 @@ Runtime ROS 2 Humble di Jetson berjalan di dalam kontainer minimal `patrol-ros2:
    echo "$DISPLAY"           # pastikan terisi (mis. :0 atau :1001)
    xhost +local:docker
    ```
-   > **Catatan Arsitektur Repo:** Image `patrol-ros2:humble` (`docker/Dockerfile`) menggunakan `ros:humble-ros-base` tanpa paket GUI untuk menghemat eMMC (~20 GB), dan `./scripts/run_docker.sh` tidak meneruskan variabel `DISPLAY` atau `/tmp/.X11-unix` secara default. Untuk membuka GUI ROS 2 dari Docker di layar NoMachine, lihat **Bagian 5D**.
+   > **Catatan Arsitektur Repo:** Image `patrol-ros2:humble` (`docker/Dockerfile`) menggunakan `ros:humble-ros-base` tanpa paket `rviz2`/`rqt` untuk menghemat eMMC (~20 GB), sementara `./scripts/run_docker.sh` otomatis meneruskan `DISPLAY` dan `/tmp/.X11-unix` saat sesi desktop aktif (misalnya untuk `show_gui:=true` pada `patrol_perception`). Untuk membuka `rviz2` / `rqt_graph` di layar NoMachine, lihat **Bagian 5D**.
 
 ### C. Build, Launch, dan Verifikasi Cepat `patrol_ws`
 
@@ -173,7 +173,7 @@ Runtime ROS 2 Humble di Jetson berjalan di dalam kontainer minimal `patrol-ros2:
    colcon build --symlink-install
    source install/setup.bash
 
-   # Jalankan seluruh node (patrol_bridge, patrol_teleop, patrol_integrator)
+   # Jalankan seluruh node (patrol_bridge + joystick/telemetry terintegrasi & patrol_integrator)
    ros2 launch patrol_bridge patrol.launch.py use_integrator:=true
    ```
    *(Jika kode tidak berubah sejak build terakhir, Anda bisa langsung menjalankan `ros2 launch` karena entrypoint kontainer otomatis me-`source` `/patrol_ws/install/setup.bash`.)*

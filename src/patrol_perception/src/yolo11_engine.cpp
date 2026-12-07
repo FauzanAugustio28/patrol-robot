@@ -1,5 +1,5 @@
 // Copyright 2026 Patrol Robot Workspace
-// YOLOv11s C++17 preprocessing, [1,84,8400] decode, class-aware NMS, and multi-backend runtime.
+// YOLOv11s C++17 preprocessing, dynamic [1, 4+C, N] decode, class-aware NMS, and multi-backend runtime.
 
 #include "patrol_perception/yolo11_engine.hpp"
 
@@ -518,9 +518,10 @@ private:
 #if (CV_VERSION_MAJOR < 4) || (CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR < 10)
     oss << "\n[SOLUSI] OpenCV < 4.10 tidak mendukung penuh operator atensi C2PSA pada YOLOv11s.\n"
         <<
-      "  - Di Laptop (Ubuntu 24.04 / Docker): pasang ONNX Runtime C++ prebuilt ke /opt/onnxruntime "
-        << "lalu rebuild 'colcon build --packages-select patrol_perception'.\n"
-        << "  - Di Jetson AGX Xavier: kompilasi model dengan './scripts/export_yolo11s.sh engine' "
+      "  - Di Laptop (x86_64): gunakan TensorRT (.engine via './scripts/export_yolo11s.sh engine') "
+        << "atau pasang ONNX Runtime C++ prebuilt ke /opt/onnxruntime lalu rebuild.\n"
+        <<
+      "  - Di Jetson AGX Xavier (aarch64): kompilasi model dengan './scripts/export_yolo11s.sh engine' "
         << "dan gunakan file models/yolo11s_fp16.engine (TensorRT 8.5.2).";
 #endif
     return oss.str();
@@ -537,6 +538,14 @@ private:
 Yolo11Detector::Yolo11Detector(const EngineConfig & cfg)
 : cfg_(cfg)
 {}
+
+std::string Yolo11Detector::classLabel(int class_id)
+{
+  if (class_id >= 0 && class_id < kNumCocoClasses) {
+    return kCocoNames[static_cast<size_t>(class_id)];
+  }
+  return "class_" + std::to_string(class_id);
+}
 
 const char * Yolo11Detector::cocoClassName(int class_id) noexcept
 {
@@ -591,7 +600,7 @@ bool Yolo11Detector::initialize(std::string & err_msg)
   if (ext == ".pt") {
     err_msg = "Bobot PyTorch (.pt) tidak dijalankan di runtime C++. "
       "Export satu kali di Laptop dengan './scripts/export_yolo11s.sh onnx yolo11s.pt' "
-      "menjadi models/yolo11s.onnx (atau compile .engine di Jetson).";
+      "menjadi models/yolo11s.onnx (atau compile .engine lokal dengan './scripts/export_yolo11s.sh engine').";
     return false;
   }
 
@@ -615,7 +624,7 @@ bool Yolo11Detector::initialize(std::string & err_msg)
     backend_ = std::move(trt);
 #else
     err_msg = "Backend TensorRT diminta tetapi binary dikompilasi tanpa TensorRT (" +
-      compiledBackendsSummary() + "). Pastikan /opt/trt-include, /opt/trt-lib, dan CUDA tersedia "
+      compiledBackendsSummary() + "). Pastikan TensorRT (NvInfer.h / libnvinfer) dan CUDA tersedia "
       "serta PATROL_ENABLE_TENSORRT=ON.";
     return false;
 #endif
@@ -666,16 +675,26 @@ bool Yolo11Detector::initialize(std::string & err_msg)
     return false;
   }
 
-  const int num_classes = std::max(0, out_rows - 4);
+  const int num_classes = out_rows - 4;
+  const size_t required_elems =
+    (out_rows > 0 && out_cols > 0) ?
+    static_cast<size_t>(out_rows) * static_cast<size_t>(out_cols) : 0ULL;
+  if (num_classes <= 0 || out_cols <= 0 || output_buf_.size() < required_elems) {
+    backend_.reset();
+    err_msg = "Dimensi output model tidak valid (harus [1, 4+C, N] dengan C >= 1)";
+    return false;
+  }
+
+  num_classes_ = num_classes;
   active_classes_.clear();
   if (cfg_.target_classes.empty()) {
-    active_classes_.reserve(static_cast<size_t>(num_classes));
-    for (int c = 0; c < num_classes; ++c) {
+    active_classes_.reserve(static_cast<size_t>(num_classes_));
+    for (int c = 0; c < num_classes_; ++c) {
       active_classes_.push_back(c);
     }
   } else {
     for (int c : cfg_.target_classes) {
-      if (c >= 0 && c < num_classes) {
+      if (c >= 0 && c < num_classes_) {
         active_classes_.push_back(c);
       }
     }
@@ -722,15 +741,25 @@ Yolo11Detector::LetterboxMeta Yolo11Detector::preprocess(const cv::Mat & bgr_fra
   float * dst_g = dst_r + area;
   float * dst_b = dst_g + area;
 
-  for (int y = 0; y < imgsz; ++y) {
-    const uint8_t * row = letterbox_buf_.ptr<uint8_t>(y);
-    const int row_off = y * imgsz;
-    for (int x = 0; x < imgsz; ++x) {
-      const int idx = row_off + x;
-      const int c = x * 3;
-      dst_b[idx] = static_cast<float>(row[c + 0]) * kInv255;
-      dst_g[idx] = static_cast<float>(row[c + 1]) * kInv255;
-      dst_r[idx] = static_cast<float>(row[c + 2]) * kInv255;
+  if (letterbox_buf_.isContinuous()) {
+    const uint8_t * src = letterbox_buf_.ptr<uint8_t>(0);
+    for (int i = 0; i < area; ++i) {
+      const int c = i * 3;
+      dst_b[i] = static_cast<float>(src[c + 0]) * kInv255;
+      dst_g[i] = static_cast<float>(src[c + 1]) * kInv255;
+      dst_r[i] = static_cast<float>(src[c + 2]) * kInv255;
+    }
+  } else {
+    for (int y = 0; y < imgsz; ++y) {
+      const uint8_t * row = letterbox_buf_.ptr<uint8_t>(y);
+      const int row_off = y * imgsz;
+      for (int x = 0; x < imgsz; ++x) {
+        const int idx = row_off + x;
+        const int c = x * 3;
+        dst_b[idx] = static_cast<float>(row[c + 0]) * kInv255;
+        dst_g[idx] = static_cast<float>(row[c + 1]) * kInv255;
+        dst_r[idx] = static_cast<float>(row[c + 2]) * kInv255;
+      }
     }
   }
 
@@ -738,19 +767,27 @@ Yolo11Detector::LetterboxMeta Yolo11Detector::preprocess(const cv::Mat & bgr_fra
 }
 
 std::vector<Detection> Yolo11Detector::postprocess(
-  const float * output, int out_rows, int out_cols,
+  const float * output, size_t output_size, int out_rows, int out_cols,
   int frame_w, int frame_h, const LetterboxMeta & lb)
 {
   std::vector<Detection> results;
-  if (out_rows <= 4 || out_cols <= 0 || active_classes_.empty()) {
+  const int num_classes = out_rows - 4;
+  if (output == nullptr || num_classes <= 0 || out_cols <= 0 ||
+    frame_w <= 0 || frame_h <= 0 || active_classes_.empty())
+  {
     return results;
   }
 
-  const int num_anchors = out_cols;
-  const float * row_cx = output + 0 * num_anchors;
-  const float * row_cy = output + 1 * num_anchors;
-  const float * row_w = output + 2 * num_anchors;
-  const float * row_h = output + 3 * num_anchors;
+  const size_t stride = static_cast<size_t>(out_cols);
+  const size_t required_elems = static_cast<size_t>(out_rows) * stride;
+  if (output_size < required_elems) {
+    return results;
+  }
+
+  const float * row_cx = output + 0 * stride;
+  const float * row_cy = output + 1 * stride;
+  const float * row_w = output + 2 * stride;
+  const float * row_h = output + 3 * stride;
   const float inv_scale = 1.0f / lb.scale;
   const float pad_xf = static_cast<float>(lb.pad_x);
   const float pad_yf = static_cast<float>(lb.pad_y);
@@ -761,12 +798,15 @@ std::vector<Detection> Yolo11Detector::postprocess(
   class_ids_buf_.clear();
   indices_buf_.clear();
 
-  // Pre-NMS filtering: evaluate only target class rows (no objectness score in YOLOv11).
-  for (int i = 0; i < num_anchors; ++i) {
+  // Pre-NMS filtering: dynamically bounded by (output_channels - 4) for COCO 80-cls or 1-cls models.
+  for (size_t i = 0; i < stride; ++i) {
     float best_score = -1.0f;
     int best_cls = -1;
     for (int cid : active_classes_) {
-      const float score = output[(4 + cid) * num_anchors + i];
+      if (cid < 0 || cid >= num_classes) {
+        continue;
+      }
+      const float score = output[static_cast<size_t>(4 + cid) * stride + i];
       if (score > best_score) {
         best_score = score;
         best_cls = cid;
@@ -811,12 +851,25 @@ std::vector<Detection> Yolo11Detector::postprocess(
   cv::dnn::NMSBoxes(nms_boxes_buf_, scores_buf_, cfg_.conf_thresh, cfg_.iou_thresh, indices_buf_);
   results.reserve(indices_buf_.size());
   for (int idx : indices_buf_) {
-    const int cid = class_ids_buf_[static_cast<size_t>(idx)];
+    const size_t u = static_cast<size_t>(idx);
+    const int cid = class_ids_buf_[u];
+    const cv::Rect & r = boxes_buf_[u];
+    const int x1 = r.x;
+    const int y1 = r.y;
+    const int x2 = r.x + r.width;
+    const int y2 = r.y + r.height;
     results.push_back({
         cid,
-        cocoClassName(cid),
-        scores_buf_[static_cast<size_t>(idx)],
-        boxes_buf_[static_cast<size_t>(idx)]
+        classLabel(cid),
+        scores_buf_[u],
+        x1,
+        y1,
+        x2,
+        y2,
+        x1 + r.width / 2,
+        y1 + r.height / 2,
+        r.width,
+        r.height
     });
   }
   return results;
@@ -845,7 +898,8 @@ std::vector<Detection> Yolo11Detector::detect(const cv::Mat & bgr_frame, double 
   }
 
   return postprocess(
-    output_buf_.data(), out_rows, out_cols, bgr_frame.cols, bgr_frame.rows, lb);
+    output_buf_.data(), output_buf_.size(), out_rows, out_cols,
+    bgr_frame.cols, bgr_frame.rows, lb);
 }
 
 }  // namespace patrol_perception
