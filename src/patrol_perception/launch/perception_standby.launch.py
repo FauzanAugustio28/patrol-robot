@@ -24,7 +24,11 @@ def generate_launch_description():
         arg('camera_width', '640', 'Lebar resolusi capture kamera V4L2/UVC (piksel)'),
         arg('camera_height', '480', 'Tinggi resolusi capture kamera V4L2/UVC (piksel)'),
         arg('camera_fps', '30.0', 'Target FPS capture kamera V4L2/UVC'),
+        arg('stereo_left', 'false', 'Potong separuh kiri frame (fallback UVC ZED 2 tanpa SDK)'),
         arg('image_topic', '/camera/image_raw', 'Topik gambar ROS (use_direct_camera:=false)'),
+        arg('depth_enabled', 'false', 'Aktifkan ekstraksi jarak 3D dari depth map ZED'),
+        arg('depth_topic', '/zed/zed_node/depth/depth_registered', 'Topik depth map ZED'),
+        arg('camera_info_topic', '/zed/zed_node/rgb/color/rect/camera_info', 'Topik CameraInfo'),
         arg('show_gui', 'false', 'Tampilkan jendela OpenCV (nonaktif otomatis jika headless)'),
     ]
 
@@ -45,7 +49,11 @@ def generate_launch_description():
             'camera_width': param('camera_width', int),
             'camera_height': param('camera_height', int),
             'camera_fps': param('camera_fps', float),
+            'stereo_left': param('stereo_left', bool),
             'image_topic': LaunchConfiguration('image_topic'),
+            'depth_enabled': param('depth_enabled', bool),
+            'depth_topic': LaunchConfiguration('depth_topic'),
+            'camera_info_topic': LaunchConfiguration('camera_info_topic'),
             'show_gui': param('show_gui', bool),
         }],
     )

@@ -1,0 +1,62 @@
+# Lean Stereolabs ZED 2 override profile for Patrol Robot (Jetson AGX Xavier & Laptop).
+# Designed for zed-ros2-wrapper v5.2+ (ZED SDK 5.2):
+#   - Grabs HD720 @ 30 FPS, downscales 2x -> 640x360 (exact YOLOv11s imgsz=640 width, 4x fewer px)
+#   - Enables 24-bit BGR8 output (SDK >= 5.1) -> zero-copy cv_bridge::toCvShare + 25% less bandwidth
+#   - Uses NEURAL_LIGHT depth (fast on Xavier) without heavy point cloud / SLAM / built-in OD
+#   - Disables ZED TF broadcasting so patrol_integrator_node owns map->odom->base_link cleanly
+---
+/**:
+  ros__parameters:
+    general:
+      camera_model: 'zed2'
+      grab_resolution: 'HD720'
+      grab_frame_rate: 30
+      pub_resolution: 'CUSTOM'
+      pub_downscale_factor: 2.0
+      pub_frame_rate: 0.0
+      enable_image_validity_check: 1
+      async_image_retrieval: false
+      publish_status: false
+
+    video:
+      enable_24bit_output: true
+      publish_rgb: true
+      publish_left_right: false
+      publish_raw: false
+      publish_gray: false
+      publish_stereo: false
+
+    depth:
+      depth_mode: 'NEURAL_LIGHT'
+      min_depth: 0.3
+      max_depth: 15.0
+      depth_stabilization: 0
+      openni_depth_mode: false
+      publish_depth_map: true
+      publish_depth_info: false
+      publish_point_cloud: false
+      publish_depth_confidence: false
+      publish_disparity: false
+
+    pos_tracking:
+      pos_tracking_enabled: false
+      publish_tf: false
+      publish_map_tf: false
+
+    sensors:
+      publish_imu: false
+      publish_imu_raw: false
+      publish_imu_tf: false
+      publish_cam_imu_transf: false
+
+    object_detection:
+      od_enabled: false
+
+    body_tracking:
+      bt_enabled: false
+
+    mapping:
+      mapping_enabled: false
+
+    debug:
+      disable_nitros: true

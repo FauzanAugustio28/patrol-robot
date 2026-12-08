@@ -3,7 +3,7 @@
 <package format="3">
   <name>patrol_perception</name>
   <version>0.1.0</version>
-  <description>C++17 YOLOv11s 2D RGB object detection node for USB UVC cameras (TensorRT / ONNX Runtime / OpenCV DNN)</description>
+  <description>C++17 YOLOv11s object detection node for ZED 2 stereo/depth and USB UVC cameras (TensorRT / ONNX Runtime / OpenCV DNN)</description>
   <maintainer email="fauzanaugustio@gmail.com">august</maintainer>
   <license>TODO: License declaration</license>
 

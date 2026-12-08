@@ -157,10 +157,21 @@ install(TARGETS yolo_detector_node
   DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY include/
   DESTINATION include)
-install(DIRECTORY launch
+install(DIRECTORY launch config
   DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest QUIET)
+  if(ament_cmake_gtest_FOUND)
+    ament_add_gtest(test_depth_fusion test/test_depth_fusion.cpp)
+    if(TARGET test_depth_fusion)
+      target_include_directories(test_depth_fusion PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+      target_include_directories(test_depth_fusion SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
+      target_link_libraries(test_depth_fusion ${OpenCV_LIBS})
+      target_compile_features(test_depth_fusion PUBLIC cxx_std_17)
+    endif()
+  endif()
   find_package(ament_lint_auto QUIET)
   if(ament_lint_auto_FOUND)
     set(ament_cmake_copyright_FOUND TRUE)
