@@ -90,6 +90,7 @@ RUN echo "# R35 (release), REVISION: 4.1" > /etc/nv_tegra_release \
 # 4. If CUDA is already visible during docker build (e.g. default-runtime=nvidia or dustynv base),
 #    compile zed-ros2-wrapper right into /opt/zed_ws; otherwise run_zed_docker.sh builds it once
 #    with host CUDA 11.4 mounted into patrol_ws/.zed_ws/install (zero duplicate CUDA on eMMC).
+ARG ZED_DESCRIPTION_TAG=0.2.0
 RUN bash -c 'set -euo pipefail; \
     if [ ! -d /usr/local/cuda/include ] && [ ! -d /usr/local/cuda-11.4/include ]; then \
       echo "[INFO] Host CUDA not mounted at docker build time; run_zed_docker.sh build will compile zed_wrapper into .zed_ws with --runtime=nvidia."; \
@@ -99,10 +100,11 @@ RUN bash -c 'set -euo pipefail; \
     else source /opt/ros/humble/setup.bash; fi; \
     mkdir -p /opt/zed_ws/src && cd /opt/zed_ws/src; \
     curl -fsSL "https://github.com/stereolabs/zed-ros2-interfaces/archive/refs/tags/${ZED_INTERFACES_TAG}.tar.gz" | tar -xz; \
+    curl -fsSL "https://github.com/stereolabs/zed-ros2-description/archive/refs/tags/${ZED_DESCRIPTION_TAG}.tar.gz" | tar -xz; \
     curl -fsSL "https://github.com/stereolabs/zed-ros2-wrapper/archive/refs/tags/${ZED_WRAPPER_TAG}.tar.gz" | tar -xz; \
     rm -rf zed-ros2-wrapper-*/zed_debug; \
     cd /opt/zed_ws; \
-    colcon build --merge-install --parallel-workers ${BUILD_JOBS} \
+    colcon build --base-paths /opt/zed_ws/src --merge-install --parallel-workers ${BUILD_JOBS} \
       --cmake-args \
         -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_TESTING=OFF \

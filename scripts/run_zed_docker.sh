@@ -22,6 +22,7 @@ ZED_SET_DIR="$WS_DIR/.zed_settings"
 ZED_WS_DIR="$WS_DIR/.zed_ws"
 ZED_WRAPPER_TAG="${PATROL_ZED_WRAPPER_TAG:-v5.2.2}"
 ZED_INTERFACES_TAG="${PATROL_ZED_INTERFACES_TAG:-5.2.1}"
+ZED_DESCRIPTION_TAG="${PATROL_ZED_DESCRIPTION_TAG:-0.2.0}"
 
 usage() {
   cat >&2 <<EOF
@@ -81,9 +82,22 @@ build_docker_run_args() {
     if [ -d /opt/trt-lib ]; then
       DOCKER_ARGS+=(-v /opt/trt-lib:/opt/trt-lib:ro)
       extra_ld+=(/opt/trt-lib)
+    elif [ -e /usr/lib/aarch64-linux-gnu/libnvinfer.so.8 ]; then
+      for lib in /usr/lib/aarch64-linux-gnu/libnvinfer*.so* /usr/lib/aarch64-linux-gnu/libmyelin.so*; do
+        if [ -f "$lib" ]; then
+          DOCKER_ARGS+=(-v "$lib:/opt/trt-lib/$(basename "$lib"):ro")
+        fi
+      done
+      extra_ld+=(/opt/trt-lib)
     fi
     if [ -d /opt/trt-include ]; then
       DOCKER_ARGS+=(-v /opt/trt-include:/opt/trt-include:ro)
+    elif [ -f /usr/include/aarch64-linux-gnu/NvInfer.h ]; then
+      for hdr in /usr/include/aarch64-linux-gnu/NvInfer*.h /usr/include/aarch64-linux-gnu/NvOnnx*.h; do
+        if [ -f "$hdr" ]; then
+          DOCKER_ARGS+=(-v "$hdr:/opt/trt-include/$(basename "$hdr"):ro")
+        fi
+      done
     fi
     extra_ld+=(/usr/lib/aarch64-linux-gnu/tegra)
     DOCKER_ARGS+=(
@@ -174,27 +188,36 @@ cmd_build() {
 
   # On ultra-frugal Jetson (ros:humble-ros-base), compile zed-ros2-wrapper once inside
   # --runtime=nvidia with host CUDA 11.4 mounted into patrol_ws/.zed_ws/install (~60 MB).
-  if [ "$IS_JETSON" -eq 1 ] && [ ! -f "$ZED_WS_DIR/install/setup.bash" ]; then
+  if [ "$IS_JETSON" -eq 1 ] && \
+     { [ ! -f "$ZED_WS_DIR/install/share/zed_wrapper/launch/zed_camera.launch.py" ] || \
+       [ ! -f "$ZED_WS_DIR/install/share/zed_description/package.xml" ]; }; then
     local jobs="${PATROL_ZED_BUILD_JOBS:-4}"
     build_docker_run_args
-    echo "[BUILD] Memeriksa/membangun zed-ros2-wrapper ($ZED_WRAPPER_TAG) dengan CUDA host Jetson..."
+    echo "[BUILD] Memeriksa/membangun zed-ros2-wrapper ($ZED_WRAPPER_TAG) + zed_description ($ZED_DESCRIPTION_TAG) dengan CUDA host Jetson..."
     docker run "${DOCKER_ARGS[@]}" "$IMAGE" bash -c "set -euo pipefail; \
-      if [ -f /opt/zed_ws/install/setup.bash ]; then echo '[OK] zed_wrapper sudah tersedia di /opt/zed_ws'; exit 0; fi; \
+      if [ -f /opt/zed_ws/install/share/zed_wrapper/launch/zed_camera.launch.py ] && \
+         [ -f /opt/zed_ws/install/share/zed_description/package.xml ]; then \
+        echo '[OK] zed_wrapper & zed_description sudah tersedia di /opt/zed_ws'; exit 0; \
+      fi; \
       echo '--- Cek link libsl_zed.so ---'; \
       ldd /usr/local/zed/lib/libsl_zed.so | grep 'not found' || echo '[OK] Semua library ZED SDK terpenuhi'; \
-      rm -rf /patrol_ws/.zed_ws/src /patrol_ws/.zed_ws/build /patrol_ws/.zed_ws/log; \
-      mkdir -p /patrol_ws/.zed_ws/src && touch /patrol_ws/.zed_ws/COLCON_IGNORE && cd /patrol_ws/.zed_ws/src; \
+      rm -rf /patrol_ws/.zed_ws/src /patrol_ws/.zed_ws/build /patrol_ws/.zed_ws/log /patrol_ws/.zed_ws/install /patrol_ws/.zed_ws/COLCON_IGNORE; \
+      mkdir -p /patrol_ws/.zed_ws/src && cd /patrol_ws/.zed_ws/src; \
       curl -fsSL 'https://github.com/stereolabs/zed-ros2-interfaces/archive/refs/tags/${ZED_INTERFACES_TAG}.tar.gz' | tar -xz; \
+      curl -fsSL 'https://github.com/stereolabs/zed-ros2-description/archive/refs/tags/${ZED_DESCRIPTION_TAG}.tar.gz' | tar -xz; \
       curl -fsSL 'https://github.com/stereolabs/zed-ros2-wrapper/archive/refs/tags/${ZED_WRAPPER_TAG}.tar.gz' | tar -xz; \
       rm -rf zed-ros2-wrapper-*/zed_debug; \
       cd /patrol_ws/.zed_ws; \
-      colcon build --merge-install --parallel-workers ${jobs} \
+      colcon build --base-paths /patrol_ws/.zed_ws/src --merge-install --parallel-workers ${jobs} \
         --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
           -DCUDA_TOOLKIT_ROOT_DIR=/usr/local/cuda \
           -DCMAKE_CXX_FLAGS='-Wl,--allow-shlib-undefined' \
         --no-warn-unused-cli; \
+      test -f /patrol_ws/.zed_ws/install/share/zed_wrapper/launch/zed_camera.launch.py; \
+      test -f /patrol_ws/.zed_ws/install/share/zed_description/package.xml; \
+      touch /patrol_ws/.zed_ws/COLCON_IGNORE; \
       rm -rf /patrol_ws/.zed_ws/build /patrol_ws/.zed_ws/log /patrol_ws/.zed_ws/src; \
-      echo '[OK] zed-ros2-wrapper terpasang di patrol_ws/.zed_ws/install'"
+      echo '[OK] zed-ros2-wrapper & zed_description terpasang di patrol_ws/.zed_ws/install'"
   fi
 
   docker system df || true

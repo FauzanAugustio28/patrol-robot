@@ -5,6 +5,7 @@ FROM ${BASE_IMAGE}
 
 ARG ZED_WRAPPER_TAG=v5.2.2
 ARG ZED_INTERFACES_TAG=5.2.1
+ARG ZED_DESCRIPTION_TAG=0.2.0
 ARG BUILD_JOBS=4
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -86,10 +87,11 @@ RUN bash -c 'set -euo pipefail; \
     source /opt/ros/humble/setup.bash; \
     mkdir -p /opt/zed_ws/src && cd /opt/zed_ws/src; \
     curl -fsSL "https://github.com/stereolabs/zed-ros2-interfaces/archive/refs/tags/${ZED_INTERFACES_TAG}.tar.gz" | tar -xz; \
+    curl -fsSL "https://github.com/stereolabs/zed-ros2-description/archive/refs/tags/${ZED_DESCRIPTION_TAG}.tar.gz" | tar -xz; \
     curl -fsSL "https://github.com/stereolabs/zed-ros2-wrapper/archive/refs/tags/${ZED_WRAPPER_TAG}.tar.gz" | tar -xz; \
     rm -rf zed-ros2-wrapper-*/zed_debug; \
     cd /opt/zed_ws; \
-    colcon build --merge-install --parallel-workers ${BUILD_JOBS} \
+    colcon build --base-paths /opt/zed_ws/src --merge-install --parallel-workers ${BUILD_JOBS} \
       --cmake-args \
         -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_TESTING=OFF \
