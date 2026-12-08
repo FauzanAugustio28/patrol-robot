@@ -194,30 +194,58 @@ cmd_build() {
     local jobs="${PATROL_ZED_BUILD_JOBS:-4}"
     build_docker_run_args
     echo "[BUILD] Memeriksa/membangun zed-ros2-wrapper ($ZED_WRAPPER_TAG) + zed_description ($ZED_DESCRIPTION_TAG) dengan CUDA host Jetson..."
-    docker run "${DOCKER_ARGS[@]}" "$IMAGE" bash -c "set -euo pipefail; \
-      if [ -f /opt/zed_ws/install/share/zed_wrapper/launch/zed_camera.launch.py ] && \
-         [ -f /opt/zed_ws/install/share/zed_description/package.xml ]; then \
-        echo '[OK] zed_wrapper & zed_description sudah tersedia di /opt/zed_ws'; exit 0; \
-      fi; \
-      echo '--- Cek link libsl_zed.so ---'; \
-      ldd /usr/local/zed/lib/libsl_zed.so | grep 'not found' || echo '[OK] Semua library ZED SDK terpenuhi'; \
-      rm -rf /patrol_ws/.zed_ws/src /patrol_ws/.zed_ws/build /patrol_ws/.zed_ws/log /patrol_ws/.zed_ws/install /patrol_ws/.zed_ws/COLCON_IGNORE; \
-      mkdir -p /patrol_ws/.zed_ws/src && cd /patrol_ws/.zed_ws/src; \
-      curl -fsSL 'https://github.com/stereolabs/zed-ros2-interfaces/archive/refs/tags/${ZED_INTERFACES_TAG}.tar.gz' | tar -xz; \
-      curl -fsSL 'https://github.com/stereolabs/zed-ros2-description/archive/refs/tags/${ZED_DESCRIPTION_TAG}.tar.gz' | tar -xz; \
-      curl -fsSL 'https://github.com/stereolabs/zed-ros2-wrapper/archive/refs/tags/${ZED_WRAPPER_TAG}.tar.gz' | tar -xz; \
-      rm -rf zed-ros2-wrapper-*/zed_debug; \
-      cd /patrol_ws/.zed_ws; \
-      colcon build --base-paths /patrol_ws/.zed_ws/src --merge-install --parallel-workers ${jobs} \
-        --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
-          -DCUDA_TOOLKIT_ROOT_DIR=/usr/local/cuda \
-          -DCMAKE_CXX_FLAGS='-Wl,--allow-shlib-undefined' \
-        --no-warn-unused-cli; \
-      test -f /patrol_ws/.zed_ws/install/share/zed_wrapper/launch/zed_camera.launch.py; \
-      test -f /patrol_ws/.zed_ws/install/share/zed_description/package.xml; \
-      touch /patrol_ws/.zed_ws/COLCON_IGNORE; \
-      rm -rf /patrol_ws/.zed_ws/build /patrol_ws/.zed_ws/log /patrol_ws/.zed_ws/src; \
-      echo '[OK] zed-ros2-wrapper & zed_description terpasang di patrol_ws/.zed_ws/install'"
+    docker run "${DOCKER_ARGS[@]}" \
+      -e "ZED_INTERFACES_TAG=$ZED_INTERFACES_TAG" \
+      -e "ZED_DESCRIPTION_TAG=$ZED_DESCRIPTION_TAG" \
+      -e "ZED_WRAPPER_TAG=$ZED_WRAPPER_TAG" \
+      -e "BUILD_JOBS=$jobs" \
+      "$IMAGE" bash -c '
+set -euo pipefail
+if [ -f /opt/zed_ws/install/share/zed_wrapper/launch/zed_camera.launch.py ] && \
+   [ -f /opt/zed_ws/install/share/zed_description/package.xml ]; then
+  echo "[OK] zed_wrapper & zed_description sudah tersedia di /opt/zed_ws"
+  exit 0
+fi
+echo "--- Cek link libsl_zed.so ---"
+ldd /usr/local/zed/lib/libsl_zed.so | grep "not found" || echo "[OK] Semua library ZED SDK terpenuhi"
+if ! command -v nvcc >/dev/null 2>&1 && [ -f /usr/local/cuda/include/cuda_runtime_api.h ]; then
+  cudart_ver="$(awk '\''$1 == "#define" && $2 == "CUDART_VERSION" {print $3; exit}'\'' /usr/local/cuda/include/cuda_runtime_api.h)"
+  if [ -n "$cudart_ver" ]; then
+    cuda_maj=$((cudart_ver / 1000))
+    cuda_min=$(((cudart_ver % 1000) / 10))
+    cat > /tmp/nvcc_ver_shim <<EOF
+#!/bin/sh
+if [ "\$1" = "--version" ] || [ "\$1" = "-V" ]; then
+  echo "Cuda compilation tools, release ${cuda_maj}.${cuda_min}, V${cuda_maj}.${cuda_min}.0"
+  exit 0
+fi
+echo "nvcc unavailable (header/runtime-only CUDA host)" >&2
+exit 1
+EOF
+    chmod +x /tmp/nvcc_ver_shim
+    export CUDA_NVCC_EXECUTABLE=/tmp/nvcc_ver_shim
+    echo "[INFO] nvcc tidak terpasang di host; memakai CUDA ${cuda_maj}.${cuda_min} headers/libs untuk C++ zed_components."
+  fi
+fi
+rm -rf /patrol_ws/.zed_ws/src /patrol_ws/.zed_ws/build /patrol_ws/.zed_ws/log /patrol_ws/.zed_ws/install /patrol_ws/.zed_ws/COLCON_IGNORE
+mkdir -p /patrol_ws/.zed_ws/src
+cd /patrol_ws/.zed_ws/src
+curl -fsSL "https://github.com/stereolabs/zed-ros2-interfaces/archive/refs/tags/${ZED_INTERFACES_TAG}.tar.gz" | tar -xz
+curl -fsSL "https://github.com/stereolabs/zed-ros2-description/archive/refs/tags/${ZED_DESCRIPTION_TAG}.tar.gz" | tar -xz
+curl -fsSL "https://github.com/stereolabs/zed-ros2-wrapper/archive/refs/tags/${ZED_WRAPPER_TAG}.tar.gz" | tar -xz
+rm -rf zed-ros2-wrapper-*/zed_debug
+cd /patrol_ws/.zed_ws
+colcon build --base-paths /patrol_ws/.zed_ws/src --merge-install --parallel-workers "${BUILD_JOBS}" \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+    -DCUDA_TOOLKIT_ROOT_DIR=/usr/local/cuda \
+    -DCMAKE_CXX_FLAGS="-Wl,--allow-shlib-undefined" \
+  --no-warn-unused-cli
+test -f /patrol_ws/.zed_ws/install/share/zed_wrapper/launch/zed_camera.launch.py
+test -f /patrol_ws/.zed_ws/install/share/zed_description/package.xml
+touch /patrol_ws/.zed_ws/COLCON_IGNORE
+rm -rf /patrol_ws/.zed_ws/build /patrol_ws/.zed_ws/log /patrol_ws/.zed_ws/src
+echo "[OK] zed-ros2-wrapper & zed_description terpasang di patrol_ws/.zed_ws/install"
+'
   fi
 
   docker system df || true
