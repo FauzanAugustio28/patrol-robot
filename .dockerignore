@@ -13,6 +13,7 @@ runs/
 .venv-yolo/
 .zed_resources/
 .zed_settings/
+.zed_ws/
 **/__pycache__/
 *.py[cod]
 *.pt

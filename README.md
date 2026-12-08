@@ -833,7 +833,7 @@ cd ~/patrol_ws
 # ./scripts/run_docker.sh ros2 launch patrol_perception perception_standby.launch.py \
 #   camera_source:=/dev/video0 camera_width:=2560 camera_height:=720 stereo_left:=true
 ```
-*(Tips hemat eMMC ~1 GB ekstra di Jetson: build tanpa PyTorch Python dengan `PATROL_ZED_BASE_IMAGE=dustynv/ros:humble-ros-base-l4t-r35.4.1 ./scripts/run_zed_docker.sh build`.)*
+*(Default Jetson memakai ulang `ros:humble-ros-base` ~723 MB yang sudah ada di eMMC + ZED SDK 5.2 ~85 MB + host CUDA 11.4/TensorRT 8.5.2 sehingga total tambahan hanya **~1,2–1,5 GB**, aman untuk eMMC 28 GB. Jika ruang eMMC >16 GB dan butuh PyTorch Python, bisa override `PATROL_ZED_BASE_IMAGE=dustynv/ros:humble-desktop-pytorch-l4t-r35.4.1 ./scripts/run_zed_docker.sh build`.)*
 
 #### 2. Menjalankan ZED 2 + YOLOv11s di Laptop (`x86_64`, Ubuntu + GPU NVIDIA)
 ```bash

@@ -67,6 +67,7 @@ models/*.cache
 .venv-yolo/
 .zed_resources/
 .zed_settings/
+.zed_ws/
 *.svo
 *.svo2
 *.area

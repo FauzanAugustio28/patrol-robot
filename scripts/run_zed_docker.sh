@@ -19,6 +19,9 @@ IMAGE="${PATROL_ZED_IMAGE:-$DEFAULT_IMAGE}"
 
 ZED_RES_DIR="$WS_DIR/.zed_resources"
 ZED_SET_DIR="$WS_DIR/.zed_settings"
+ZED_WS_DIR="$WS_DIR/.zed_ws"
+ZED_WRAPPER_TAG="${PATROL_ZED_WRAPPER_TAG:-v5.2.2}"
+ZED_INTERFACES_TAG="${PATROL_ZED_INTERFACES_TAG:-5.2.1}"
 
 usage() {
   cat >&2 <<EOF
@@ -27,7 +30,7 @@ Usage: $(basename "$0") <check|perf|build|clean|COMMAND...>
 Commands:
   check             Verifikasi ZED 2 USB 3.0 SuperSpeed (2b03:f780 / 2b03:f781), ruang disk, & nvpmodel
   perf              (Jetson) Aktifkan mode daya penuh MAXN (nvpmodel -m 0 + jetson_clocks)
-  build             Build image ZED Docker lokal ($IMAGE) menggunakan konteks minimal docker/
+  build             Build image ZED Docker hemat eMMC ($IMAGE) + zed-ros2-wrapper ($ZED_WRAPPER_TAG)
   clean             Bersihkan Docker build cache & dangling layers (hemat eMMC 28 GB)
   [COMMAND...]      Jalankan shell atau perintah ROS 2 di dalam container ZED (isolated di patrol_ws)
 
@@ -37,6 +40,77 @@ Examples:
   $(basename "$0") colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
   $(basename "$0") ros2 launch patrol_perception perception_zed2.launch.py
 EOF
+}
+
+build_docker_run_args() {
+  mkdir -p "$ZED_RES_DIR" "$ZED_SET_DIR"
+  DOCKER_ARGS=(
+    --rm
+    --privileged
+    --network=host
+    --ipc=host
+    -v /dev/bus/usb:/dev/bus/usb
+    -v /dev/input:/dev/input
+    -v "$ZED_RES_DIR:/usr/local/zed/resources"
+    -v "$ZED_SET_DIR:/usr/local/zed/settings"
+    -v "$WS_DIR:/patrol_ws"
+    -w /patrol_ws
+    -e "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}"
+  )
+
+  if [ -n "${RMW_IMPLEMENTATION:-}" ]; then
+    DOCKER_ARGS+=(-e "RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION")
+  fi
+
+  local extra_ld=("/usr/local/zed/lib")
+  if [ "$IS_JETSON" -eq 1 ]; then
+    DOCKER_ARGS+=(--runtime=nvidia)
+    if [ -f /etc/nv_tegra_release ]; then
+      DOCKER_ARGS+=(-v /etc/nv_tegra_release:/etc/nv_tegra_release:ro)
+    fi
+    if [ -d /usr/local/cuda-11.4 ]; then
+      DOCKER_ARGS+=(
+        -v /usr/local/cuda-11.4:/usr/local/cuda-11.4:ro
+        -v /usr/local/cuda-11.4:/usr/local/cuda:ro
+      )
+      extra_ld+=(/usr/local/cuda-11.4/lib64)
+    elif [ -d /usr/local/cuda ]; then
+      DOCKER_ARGS+=(-v /usr/local/cuda:/usr/local/cuda:ro)
+      extra_ld+=(/usr/local/cuda/lib64)
+    fi
+    if [ -d /opt/trt-lib ]; then
+      DOCKER_ARGS+=(-v /opt/trt-lib:/opt/trt-lib:ro)
+      extra_ld+=(/opt/trt-lib)
+    fi
+    if [ -d /opt/trt-include ]; then
+      DOCKER_ARGS+=(-v /opt/trt-include:/opt/trt-include:ro)
+    fi
+    extra_ld+=(/usr/lib/aarch64-linux-gnu/tegra)
+    DOCKER_ARGS+=(
+      -e CUDA_HOME=/usr/local/cuda
+      -e "PATH=/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    )
+  else
+    DOCKER_ARGS+=(--gpus all)
+  fi
+
+  local ld_joined
+  ld_joined="$(IFS=:; echo "${extra_ld[*]}")"
+  DOCKER_ARGS+=(-e "LD_LIBRARY_PATH=$ld_joined")
+
+  if [ -n "${DISPLAY:-}" ] && [ -d /tmp/.X11-unix ]; then
+    if command -v xhost >/dev/null 2>&1; then
+      xhost +local:docker >/dev/null 2>&1 || true
+    fi
+    DOCKER_ARGS+=(
+      -e "DISPLAY=$DISPLAY"
+      -e QT_X11_NO_MITSHM=1
+      -v /tmp/.X11-unix:/tmp/.X11-unix:rw
+    )
+    if [ -n "${XAUTHORITY:-}" ] && [ -f "$XAUTHORITY" ]; then
+      DOCKER_ARGS+=(-e "XAUTHORITY=$XAUTHORITY" -v "$XAUTHORITY:$XAUTHORITY:ro")
+    fi
+  fi
 }
 
 cmd_check() {
@@ -97,7 +171,34 @@ cmd_build() {
   fi
   echo "[BUILD] Image=$IMAGE | Dockerfile=$DOCKERFILE | Context=$WS_DIR/docker"
   docker build -t "$IMAGE" -f "$DOCKERFILE" "${build_args[@]}" "$WS_DIR/docker"
+
+  # On ultra-frugal Jetson (ros:humble-ros-base), compile zed-ros2-wrapper once inside
+  # --runtime=nvidia with host CUDA 11.4 mounted into patrol_ws/.zed_ws/install (~60 MB).
+  if [ "$IS_JETSON" -eq 1 ] && [ ! -f "$ZED_WS_DIR/install/setup.bash" ]; then
+    local jobs="${PATROL_ZED_BUILD_JOBS:-4}"
+    build_docker_run_args
+    echo "[BUILD] Memeriksa/membangun zed-ros2-wrapper ($ZED_WRAPPER_TAG) dengan CUDA host Jetson..."
+    docker run "${DOCKER_ARGS[@]}" "$IMAGE" bash -c "set -euo pipefail; \
+      if [ -f /opt/zed_ws/install/setup.bash ]; then echo '[OK] zed_wrapper sudah tersedia di /opt/zed_ws'; exit 0; fi; \
+      echo '--- Cek link libsl_zed.so ---'; \
+      ldd /usr/local/zed/lib/libsl_zed.so | grep 'not found' || echo '[OK] Semua library ZED SDK terpenuhi'; \
+      rm -rf /patrol_ws/.zed_ws/src /patrol_ws/.zed_ws/build /patrol_ws/.zed_ws/log; \
+      mkdir -p /patrol_ws/.zed_ws/src && touch /patrol_ws/.zed_ws/COLCON_IGNORE && cd /patrol_ws/.zed_ws/src; \
+      curl -fsSL 'https://github.com/stereolabs/zed-ros2-interfaces/archive/refs/tags/${ZED_INTERFACES_TAG}.tar.gz' | tar -xz; \
+      curl -fsSL 'https://github.com/stereolabs/zed-ros2-wrapper/archive/refs/tags/${ZED_WRAPPER_TAG}.tar.gz' | tar -xz; \
+      rm -rf zed-ros2-wrapper-*/zed_debug; \
+      cd /patrol_ws/.zed_ws; \
+      colcon build --merge-install --parallel-workers ${jobs} \
+        --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+          -DCUDA_TOOLKIT_ROOT_DIR=/usr/local/cuda \
+          -DCMAKE_CXX_FLAGS='-Wl,--allow-shlib-undefined' \
+        --no-warn-unused-cli; \
+      rm -rf /patrol_ws/.zed_ws/build /patrol_ws/.zed_ws/log /patrol_ws/.zed_ws/src; \
+      echo '[OK] zed-ros2-wrapper terpasang di patrol_ws/.zed_ws/install'"
+  fi
+
   docker system df || true
+  df -h / "$WS_DIR" | awk 'NR==1 || !seen[$1]++'
 }
 
 cmd_clean() {
@@ -135,48 +236,7 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "$ZED_RES_DIR" "$ZED_SET_DIR"
-
-DOCKER_ARGS=(
-  --rm
-  --privileged
-  --network=host
-  --ipc=host
-  -v /dev/bus/usb:/dev/bus/usb
-  -v /dev/input:/dev/input
-  -v "$ZED_RES_DIR:/usr/local/zed/resources"
-  -v "$ZED_SET_DIR:/usr/local/zed/settings"
-  -v "$WS_DIR:/patrol_ws"
-  -w /patrol_ws
-  -e "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}"
-)
-
-if [ -n "${RMW_IMPLEMENTATION:-}" ]; then
-  DOCKER_ARGS+=(-e "RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION")
-fi
-
-if [ "$IS_JETSON" -eq 1 ]; then
-  DOCKER_ARGS+=(--runtime=nvidia)
-  if [ -f /etc/nv_tegra_release ]; then
-    DOCKER_ARGS+=(-v /etc/nv_tegra_release:/etc/nv_tegra_release:ro)
-  fi
-else
-  DOCKER_ARGS+=(--gpus all)
-fi
-
-if [ -n "${DISPLAY:-}" ] && [ -d /tmp/.X11-unix ]; then
-  if command -v xhost >/dev/null 2>&1; then
-    xhost +local:docker >/dev/null 2>&1 || true
-  fi
-  DOCKER_ARGS+=(
-    -e "DISPLAY=$DISPLAY"
-    -e QT_X11_NO_MITSHM=1
-    -v /tmp/.X11-unix:/tmp/.X11-unix:rw
-  )
-  if [ -n "${XAUTHORITY:-}" ] && [ -f "$XAUTHORITY" ]; then
-    DOCKER_ARGS+=(-e "XAUTHORITY=$XAUTHORITY" -v "$XAUTHORITY:$XAUTHORITY:ro")
-  fi
-fi
+build_docker_run_args
 
 if [ -t 0 ] && [ -t 1 ]; then
   DOCKER_ARGS+=(-it)
