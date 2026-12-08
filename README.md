@@ -145,33 +145,44 @@ Frame wire total **40 byte** (`SOF[2] + LEN[1] + PAYLOAD[35] + CRC16[2]`):
 patrol_ws/
 ├── .vscode/                             # Konfigurasi portabel VS Code (ekstensi, IntelliSense, task build)
 ├── docker/
-│   └── Dockerfile                       # Image minimal ros:humble-ros-base + OpenCV/cv_bridge (tanpa PyTorch)
+│   ├── .dockerignore                    # Jaga build context docker/ seminimal mungkin
+│   ├── Dockerfile                       # Image ringan ros:humble-ros-base (bridge/integrator/UVC)
+│   ├── Dockerfile.zed.jetson            # ZED SDK 5.2 (L4T 35.4) + zed-ros2-wrapper v5.2.2 + ROS 2 Humble (ARM64)
+│   └── Dockerfile.zed.x86               # ZED SDK 5.2 (CUDA 12.8) + zed-ros2-wrapper v5.2.2 + ROS 2 Humble (Laptop x86_64)
 ├── docs/
 │   └── nomachine_setup.md               # Panduan Remote Access NoMachine (headless) & alur kerja patrol_ws
 ├── models/
 │   └── .gitkeep                         # Penyimpanan lokal model YOLOv11s (.pt/.onnx/.engine, git-ignored)
 ├── scripts/
 │   ├── export_yolo11s.sh                # Export ONNX opset 17 (Laptop) & compile/benchmark TensorRT FP16 lokal (Laptop/Jetson)
-│   ├── run_docker.sh                    # Build & jalankan container lintas arsitektur (x86_64/aarch64, GPU, /dev/video*, X11 GUI)
+│   ├── run_docker.sh                    # Container ringan lintas arsitektur (bridge/integrator/UVC)
+│   ├── run_zed_docker.sh                # Container ZED 2 isolated (.zed_resources, USB 3.0 check, MAXN, eMMC clean)
 │   └── setup_stm32_net.sh               # Set IP statis 192.168.0.28/24 (never-default yes)
 ├── src/
-│   ├── patrol_bridge/                   # Bridge UDP <-> STM32, Joystick & Low-Level Telemetry Integrator, Dual 2D EKF, GPS NMEA/UBX, unit test, & launch
-│   └── patrol_perception/               # Package standby YOLOv11s C++17 2D RGB (USB UVC V4L2/MJPEG, rclcpp_components, TRT/ORT/OpenCV)
+│   ├── patrol_bridge/                   # Bridge UDP <-> STM32, Central Integrator Coordinator (EKF, Joystick, Perception, Telemetry), GPS NMEA/UBX
+│   └── patrol_perception/               # Package YOLOv11s C++17 (ZED 2 zero-copy + depth ROI & USB UVC V4L2, TRT/ORT/OpenCV)
 │       ├── CMakeLists.txt
 │       ├── package.xml
+│       ├── config/
+│       │   └── zed2_patrol.yaml         # Profil hemat GPU ZED 2 (HD720->640x360 BGR8, NEURAL_LIGHT, tanpa TF/pointcloud)
 │       ├── include/patrol_perception/
-│       │   └── yolo11_engine.hpp        # Struct deteksi 2D murni, antarmuka backend inferensi, & deklarasi detektor
+│       │   ├── depth_fusion.hpp         # Ekstraksi median depth center-ROI 30% + zona STOP/SLOW/CLEAR (<0.1 ms)
+│       │   └── yolo11_engine.hpp        # Struct deteksi 2D, antarmuka backend inferensi, & deklarasi detektor
 │       ├── src/
 │       │   ├── yolo11_engine.cpp        # Letterbox, decode dinamis [1, 4+C, N], NMS, & backend (TRT/ORT/OpenCV DNN)
-│       │   └── yolo_detector_node.cpp   # Komponen ROS 2 (capture V4L2 MJPEG default, topik ROS 2, & JSON 2D)
-│       └── launch/
-│           └── perception_standby.launch.py  # Peluncuran standby kamera USB UVC RGB (GUI / headless)
+│       │   └── yolo_detector_node.cpp   # Komponen ROS 2 (ZED 2 RGB+Depth, USB UVC, stereo_left fallback, JSON & lazy debug)
+│       ├── launch/
+│       │   ├── perception_standby.launch.py  # Peluncuran USB UVC RGB / fallback UVC stereo_left
+│       │   └── perception_zed2.launch.py     # Komposisi zero-copy zed_wrapper + YOLOv11s satu container
+│       └── test/
+│           └── test_depth_fusion.cpp    # Unit test gtest ekstraksi median depth & zona obstacle
 ├── firmware/
 │   ├── COLCON_IGNORE                    # Agar colcon build selalu mengabaikan folder firmware
 │   └── PatrolSTM/                       # Proyek STM32CubeIDE (STM32F407VGTX + W5500)
-├── requirements-yolo.txt                # Khusus export offline satu kali .pt -> .onnx di virtualenv Laptop
+├── requirements-yolo.txt                # Khusus export offline satu kali .pt -> .onnx di virtualenv Laptop (numpy<2)
+├── .dockerignore                        # Cegah build/models/.zed_resources masuk build context Docker
 ├── .gitattributes                       # Tandai Drivers/ & Middlewares/ STM32 sebagai vendored
-└── .gitignore
+└── .gitignore                           # Abaikan build/, .zed_resources/, *.engine, *.onnx, *.svo*, dll.
 ```
 
 ---
@@ -561,9 +572,9 @@ ros2 service call /patrol/clear_estop std_srvs/srv/Trigger {}
 
 ---
 
-## 8. Object Detection (YOLOv11s — USB UVC RGB, ROS 2 C++17)
+## 8. Object Detection (YOLOv11s — Stereolabs ZED 2 & USB UVC, ROS 2 C++17)
 
-Modul deteksi objek adalah **package ROS 2 C++17 native (`src/patrol_perception`)** yang membaca kamera **USB UVC RGB standar** (`/dev/video*`, seperti Logitech BRIO atau webcam Laptop) secara langsung via V4L2/MJPEG dengan *zero buffer lag* (`CAP_PROP_BUFFERSIZE=1`), serta tetap mendukung input topik ROS 2 (`sensor_msgs/msg/Image`) dan komposisi *zero-copy* (`rclcpp_components`). Modul ini berstatus *standby / on-demand* sehingga lokomosi inti (`patrol_bridge`) tetap terisolasi.
+Modul deteksi objek adalah **package ROS 2 C++17 native (`src/patrol_perception`)** yang mendukung **Stereolabs ZED 2** (komposisi *zero-copy* `rclcpp_components` dengan `zed-ros2-wrapper v5.2.2` + fusi kedalaman *median center-ROI* `< 0,1 ms` tanpa point cloud, maupun *fallback* UVC `stereo_left:=true`) serta **kamera USB UVC RGB standar** (`/dev/video*` via V4L2/MJPEG, `CAP_PROP_BUFFERSIZE=1`). Modul ini berstatus *standby / on-demand* sehingga lokomosi inti (`patrol_bridge`) tetap terisolasi.
 
 ### A. Arsitektur C++17 & Dukungan Dual-Target (`x86_64` ↔ `aarch64`)
 
@@ -766,11 +777,13 @@ File `.engine` TensorRT terikat pada arsitektur GPU dan versi TensorRT masing-ma
 
 | Arah | Topik | Tipe Pesan | QoS / Keterangan |
 | --- | --- | --- | --- |
-| Sub opsional | `/camera/image_raw` *(via `image_topic`)* | `sensor_msgs/msg/Image` | Aktif saat `use_direct_camera:=false`; `SensorDataQoS().keep_last(1)` (*zero-copy* di *component container*) |
-| Pub | `/perception/detections_json` | `std_msgs/msg/String` | Payload JSON 2D (`stamp`, `backend`, `infer_ms`, `fps`, `frame_width`, `frame_height`, `counts`, `detections`) |
+| Sub opsional | `/zed/zed_node/rgb/color/rect/image` *(atau `/camera/image_raw`)* | `sensor_msgs/msg/Image` | Aktif saat `use_direct_camera:=false`; `SensorDataQoS().keep_last(1)` (*zero-copy* di *component container*) |
+| Sub opsional (ZED 2) | `/zed/zed_node/depth/depth_registered`, `/zed/zed_node/rgb/color/rect/camera_info` | `Image` (`32FC1`/`16UC1`), `CameraInfo` | Aktif saat `depth_enabled:=true`; *zero-copy share* `cv_bridge::toCvShare`, drop frame lama |
+| Pub | `/perception/detections_json` | `std_msgs/msg/String` | JSON deteksi (`counts` + `detections`; menyertakan `obstacle` & `depth_m`/`x_m`/`y_m`/`z_m` saat `depth_enabled:=true`) |
+| Pub opsional (ZED 2) | `/perception/obstacle_speed_scale` | `std_msgs/msg/Float32` | Skala kecepatan aman `0.0` (STOP) .. `1.0` (CLEAR) dari jarak minimum obstacle (`depth_enabled:=true`) |
 | Pub | `/perception/debug_image` | `sensor_msgs/msg/Image` | ***Lazy rendering***: hanya dirender dan dipublikasikan bila ada subscriber aktif |
 
-#### Parameter Penting (`perception_standby.launch.py` / `yolo_detector_node`)
+#### Parameter Penting (`perception_zed2.launch.py` / `perception_standby.launch.py`)
 
 | Parameter | Default | Keterangan |
 | --- | --- | --- |
@@ -779,12 +792,72 @@ File `.engine` TensorRT terikat pada arsitektur GPU dan versi TensorRT masing-ma
 | `imgsz` | `640` | Resolusi input inferensi (kelipatan 32, *letterbox* menjaga rasio aspek) |
 | `conf_thresh` / `iou_thresh` | `0.45` / `0.45` | Ambang *confidence* dan IoU untuk NMS (*class-aware*) |
 | `max_fps` | `15.0` | Pembatas *frame rate* inferensi untuk menjaga *headroom* GPU/CPU |
-| `use_direct_camera` | `true` | `true`: capture langsung USB UVC via OpenCV/V4L2; `false`: subscribe topik ROS 2 |
+| `use_direct_camera` | `true` *(standby)* / `false` *(zed2)* | `true`: capture langsung USB UVC via V4L2; `false`: subscribe topik ROS 2 / ZED |
 | `camera_source` | `"0"` | Indeks kamera (`0`), `/dev/videoX`, URL RTSP, atau path video `.mp4` |
-| `camera_width` / `camera_height` / `camera_fps` | `640` / `480` / `30.0` | Resolusi dan FPS capture V4L2/UVC (MJPEG + `BUFFERSIZE=1` dengan *graceful fallback*) |
-| `image_topic` | `"/camera/image_raw"` | Topik gambar input saat `use_direct_camera:=false` |
+| `stereo_left` | `false` | `true`: potong separuh kiri (*zero-copy* ROI) untuk *fallback* UVC ZED 2 tanpa ZED SDK |
+| `depth_enabled` | `false` *(standby)* / `true` *(zed2)* | Ekstraksi jarak 3D *median center-ROI 30%* dari depth map ZED tanpa point cloud |
+| `depth_mode` *(zed2)* | `NEURAL_LIGHT` | Mode kedalaman ZED SDK 5.2 (`NEURAL_LIGHT` seimbang di Xavier, `NONE` untuk RGB murni) |
+| `obstacle_stop_dist_m` / `obstacle_slow_dist_m` | `1.2` / `3.0` | Ambang zona STOP (`speed_scale=0.0`) dan SLOW (ramp linear) |
 | `show_gui` | `false` | Tampilkan jendela OpenCV lokal (otomatis nonaktif jika `$DISPLAY` kosong / SSH) |
-| `target_classes` | `[0, 2, 3, 5, 7, 15, 16]` | Filter ID kelas target (`person`, `car`, `motorcycle`, `bus`, `truck`, `cat`, `dog`; otomatis dibatasi jumlah kelas model, kosongkan `[]` untuk semua kelas) |
+| `target_classes` | `[0, 2, 3, 5, 7, 15, 16]` | Filter ID kelas target (`person`, `car`, `motorcycle`, `bus`, `truck`, `cat`, `dog`; kosongkan `[]` untuk semua kelas) |
+
+---
+
+### G. Integrasi Kamera Stereolabs ZED 2 (Docker Terisolasi di `patrol_ws` — Jetson & Laptop)
+
+Seluruh setup ZED SDK **5.2**, `zed-ros2-wrapper v5.2.2`, cache TensorRT ZED (`.zed_resources/`), dan profil parameter (`config/zed2_patrol.yaml`) terisolasi penuh di dalam `patrol_ws`.
+
+#### Optimasi Performa & Hemat eMMC 28 GB
+- **Zero-Copy Intra-Process (`perception_zed2.launch.py`):** `stereolabs::ZedCamera` dan `patrol_perception::YoloDetectorNode` dimuat ke dalam satu `component_container_isolated` (`use_intra_process_comms: true`) sehingga frame dikirim lewat pointer RAM tanpa serialisasi DDS.
+- **Profil ZED 2 Hemat GPU (`config/zed2_patrol.yaml`):** Grab `HD720 @ 30 FPS` → *downscale* 2× ke **`640×360`** (lebar cocok tepat dengan `imgsz=640`), aktifkan **`enable_24bit_output: true`** (BGR8 24-bit langsung dari ZED SDK ≥ 5.1 → hemat 25% bandwidth & *zero-copy* `cv_bridge::toCvShare`), gunakan `depth_mode: NEURAL_LIGHT`, serta matikan *point cloud*, *positional tracking*/TF ZED (bebas konflik TF dengan `patrol_integrator_node`), dan OD internal ZED.
+- **Perlindungan Dependency & eMMC:** Menggunakan `cython3`, mengunci `numpy<2` agar ABI `cv_bridge` ROS 2 Humble aman, menginstal `ultralytics --no-deps` tanpa menimpa PyTorch CUDA bawaan Jetson, me-mount persisten `patrol_ws/.zed_resources:/usr/local/zed/resources`, membersihkan `/opt/zed_ws/{build,src}` di layer yang sama, serta menyediakan `.dockerignore` + `./scripts/run_zed_docker.sh clean`.
+
+#### 1. Menjalankan ZED 2 + YOLOv11s di Jetson AGX Xavier (`aarch64`, L4T R35.4.1 / JetPack 5.1.2)
+```bash
+cd ~/patrol_ws
+./scripts/run_zed_docker.sh check     # Verifikasi USB 3.0 SuperSpeed (2b03:f780 & 2b03:f781) + ruang eMMC
+./scripts/run_zed_docker.sh perf      # Aktifkan MAXN (nvpmodel -m 0 + jetson_clocks)
+./scripts/run_zed_docker.sh build     # Build patrol-zed:humble-jetson (ZED SDK 5.2 L4T 35.4 + zed-ros2-wrapper v5.2.2)
+./scripts/run_zed_docker.sh clean     # Bersihkan build cache Docker agar eMMC 28 GB tetap lega
+
+# Build patrol_ws (Release) & compile TensorRT FP16 lokal (sekali setelah model .onnx berubah)
+./scripts/run_zed_docker.sh colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
+./scripts/export_yolo11s.sh engine
+
+# Jalankan ZED 2 + YOLOv11s (zero-copy RGB + Depth NEURAL_LIGHT, headless)
+./scripts/run_zed_docker.sh ros2 launch patrol_perception perception_zed2.launch.py \
+  model_path:=models/yolo11s_fp16.engine max_fps:=15.0 show_gui:=false
+
+# Mode RGB murni FPS lebih tinggi (tanpa depth) atau fallback UVC langsung tanpa ZED SDK:
+# ./scripts/run_zed_docker.sh ros2 launch patrol_perception perception_zed2.launch.py depth_enabled:=false
+# ./scripts/run_docker.sh ros2 launch patrol_perception perception_standby.launch.py \
+#   camera_source:=/dev/video0 camera_width:=2560 camera_height:=720 stereo_left:=true
+```
+*(Tips hemat eMMC ~1 GB ekstra di Jetson: build tanpa PyTorch Python dengan `PATROL_ZED_BASE_IMAGE=dustynv/ros:humble-ros-base-l4t-r35.4.1 ./scripts/run_zed_docker.sh build`.)*
+
+#### 2. Menjalankan ZED 2 + YOLOv11s di Laptop (`x86_64`, Ubuntu + GPU NVIDIA)
+```bash
+cd ~/patrol_ws
+./scripts/run_zed_docker.sh check     # Pastikan ZED 2 terdeteksi pada port USB 3.0 (5000M/10000M)
+./scripts/run_zed_docker.sh build     # Build patrol-zed:humble-x86 (stereolabs/zed:5.2-devel-cuda12.8-ubuntu22.04 + Humble)
+./scripts/run_zed_docker.sh colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
+
+# Jalankan ZED 2 + YOLOv11s dengan GUI lokal (X11 diteruskan otomatis)
+./scripts/run_zed_docker.sh ros2 launch patrol_perception perception_zed2.launch.py \
+  model_path:=models/yolo11s_fp16.engine show_gui:=true
+
+# (Fallback uji cepat di Laptop tanpa ZED SDK memakai lensa kiri ZED 2 via V4L2:)
+# ros2 launch patrol_perception perception_standby.launch.py \
+#   camera_source:=/dev/video2 camera_width:=2560 camera_height:=720 stereo_left:=true show_gui:=true
+```
+
+#### Troubleshooting Singkat ZED 2 & eMMC
+| Gejala | Penyebab Umum | Solusi |
+| --- | --- | --- |
+| ZED 2 tidak terdeteksi / FPS drop parah | Terhubung ke port/kabel USB 2.0 (`480M`), bukan USB 3.0 (`5000M`/`10000M`) | Jalankan `./scripts/run_zed_docker.sh check`; pastikan `2b03:f780` tampil pada Bus USB 3.0 (`5000M`) |
+| Startup ZED pertama kali lambat (3–5 menit) | ZED SDK sedang mengompilasi engine TensorRT `NEURAL_LIGHT` pertama kali | Normal satu kali saja; hasil disimpan permanen di `patrol_ws/.zed_resources/` |
+| Ruang eMMC Jetson menipis saat rebuild | Cache layer Docker atau `.engine` lama menumpuk | Jalankan `./scripts/run_zed_docker.sh clean` dan cek `df -h /` |
+| `cv_bridge` error `AttributeError: _ARRAY_API` | NumPy ter-upgrade ke `>= 2.0` oleh pip | Pastikan `numpy<2` terkunci (sudah di-pin di Dockerfile ZED & `requirements-yolo.txt`) |
 
 #### Verifikasi Output Deteksi 2D
 
