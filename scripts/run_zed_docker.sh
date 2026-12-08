@@ -50,14 +50,19 @@ build_docker_run_args() {
     --privileged
     --network=host
     --ipc=host
-    -v /dev/bus/usb:/dev/bus/usb
-    -v /dev/input:/dev/input
+    --pid=host
+    -v /dev:/dev
+    -v /dev/shm:/dev/shm
     -v "$ZED_RES_DIR:/usr/local/zed/resources"
     -v "$ZED_SET_DIR:/usr/local/zed/settings"
     -v "$WS_DIR:/patrol_ws"
     -w /patrol_ws
     -e "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}"
   )
+
+  if [ -d /run/udev ]; then
+    DOCKER_ARGS+=(-v /run/udev:/run/udev:ro)
+  fi
 
   if [ -n "${RMW_IMPLEMENTATION:-}" ]; then
     DOCKER_ARGS+=(-e "RMW_IMPLEMENTATION=$RMW_IMPLEMENTATION")
@@ -99,7 +104,10 @@ build_docker_run_args() {
         fi
       done
     fi
-    extra_ld+=(/usr/lib/aarch64-linux-gnu/tegra)
+    if [ -f /usr/share/glvnd/egl_vendor.d/10_nvidia.json ]; then
+      DOCKER_ARGS+=(-v /usr/share/glvnd/egl_vendor.d/10_nvidia.json:/usr/share/glvnd/egl_vendor.d/10_nvidia.json:ro)
+    fi
+    extra_ld+=(/usr/lib/aarch64-linux-gnu/tegra /usr/lib/aarch64-linux-gnu/tegra-egl)
     DOCKER_ARGS+=(
       -e CUDA_HOME=/usr/local/cuda
       -e "PATH=/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -115,6 +123,7 @@ build_docker_run_args() {
   if [ -n "${DISPLAY:-}" ] && [ -d /tmp/.X11-unix ]; then
     if command -v xhost >/dev/null 2>&1; then
       xhost +local:docker >/dev/null 2>&1 || true
+      xhost +si:localuser:root >/dev/null 2>&1 || true
     fi
     DOCKER_ARGS+=(
       -e "DISPLAY=$DISPLAY"
@@ -134,7 +143,7 @@ cmd_check() {
   else
     if lsusb | grep -qi "2b03:f780"; then
       local zed_bus
-      zed_bus="$(lsusb | grep -i '2b03:f780' | awk '{print $2}' | head -n 1)"
+      zed_bus="$(lsusb | grep -i '2b03:f780' | awk '{printf "%02d", $2+0; exit}')"
       echo "[OK] ZED 2 Video Stereo terdeteksi (2b03:f780, Bus ${zed_bus})"
       if lsusb -t | awk -v b="Bus ${zed_bus}." '$0 ~ b {f=1} f && /uvcvideo/ {print; exit}' | grep -qE "5000M|10000M"; then
         echo "[OK] Link USB 3.0 SuperSpeed aktif (5000M/10000M)"
