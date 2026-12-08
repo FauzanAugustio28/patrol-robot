@@ -1,0 +1,5 @@
+# Keep docker/ build context strictly minimal
+*.log
+*.tmp
+*.swp
+*~

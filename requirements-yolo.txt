@@ -3,6 +3,6 @@
 # ROS 2 C++17 native 'src/patrol_perception' (TensorRT / ONNX Runtime C++).
 ultralytics
 opencv-python
-numpy
+numpy<2
 onnx
 onnxslim

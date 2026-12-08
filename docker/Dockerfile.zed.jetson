@@ -1,0 +1,117 @@
+# Stereolabs ZED SDK 5.2 + zed-ros2-wrapper (v5.2.2) + ROS 2 Humble for Jetson AGX Xavier
+# Target: ARM64, L4T R35.4.1 (JetPack 5.1.2), 28 GB eMMC-frugal layers.
+# Default base includes CUDA 11.4, TensorRT 8.5.2, ROS 2 Humble, and GPU PyTorch.
+# Override BASE_IMAGE=dustynv/ros:humble-ros-base-l4t-r35.4.1 for ~1 GB smaller image without PyTorch.
+ARG BASE_IMAGE=dustynv/ros:humble-desktop-pytorch-l4t-r35.4.1
+FROM ${BASE_IMAGE}
+
+ARG ZED_SDK_URL=https://download.stereolabs.com/zedsdk/5.2/l4t35.4/jetsons
+ARG ZED_WRAPPER_TAG=v5.2.2
+ARG ZED_INTERFACES_TAG=5.2.1
+ARG BUILD_JOBS=4
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ROS_DISTRO=humble \
+    CMAKE_PREFIX_PATH=/usr/local/zed \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=all
+
+# 1. Core build/runtime deps (cython3 for Ubuntu 20.04/22.04 Jammy compat) & cleanup in same layer.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    curl \
+    cython3 \
+    git \
+    iputils-ping \
+    joystick \
+    libdraco-dev \
+    libeigen3-dev \
+    libgeographic-dev \
+    libopencv-dev \
+    libusb-1.0-0-dev \
+    libyaml-cpp-dev \
+    nlohmann-json3-dev \
+    python3-dev \
+    python3-pip \
+    python3-setuptools \
+    python3-wheel \
+    udev \
+    usbutils \
+    v4l-utils \
+    wget \
+    zlib1g-dev \
+    zstd \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. Pin numpy<2 (ROS 2 Humble cv_bridge ABI) & install ultralytics WITHOUT overwriting GPU PyTorch.
+RUN python3 -m pip install --no-cache-dir \
+    "numpy<2" \
+    "cython<3" \
+    protobuf \
+    pyyaml \
+    tqdm \
+    psutil \
+    pillow \
+    requests \
+    scipy \
+    matplotlib \
+    && python3 -m pip install --no-cache-dir --no-deps ultralytics ultralytics-thop
+
+# 3. Install ZED SDK 5.2 for L4T 35.4 silently (skip heavy GUI tools & redundant ZED OD models).
+#    /usr/local/zed/resources is cleared here and bind-mounted from patrol_ws/.zed_resources at runtime.
+RUN echo "# R35 (release), REVISION: 4.1" > /etc/nv_tegra_release \
+    && wget -q --no-check-certificate -O /tmp/ZED_SDK_JP.run "${ZED_SDK_URL}" \
+    && chmod +x /tmp/ZED_SDK_JP.run \
+    && /tmp/ZED_SDK_JP.run -- silent skip_tools skip_od_module \
+    && if [ -f /usr/lib/aarch64-linux-gnu/tegra/libv4l2.so.0 ]; then \
+         ln -sf /usr/lib/aarch64-linux-gnu/tegra/libv4l2.so.0 /usr/lib/aarch64-linux-gnu/libv4l2.so; \
+       fi \
+    && rm -rf /tmp/ZED_SDK_JP.run /usr/local/zed/resources/* /tmp/*
+
+# 4. Build zed-ros2-wrapper (Release, tests off) into /opt/zed_ws and purge build/src to save eMMC.
+RUN bash -c 'set -euo pipefail; \
+    if [ -f /opt/ros/humble/install/setup.bash ]; then source /opt/ros/humble/install/setup.bash; \
+    else source /opt/ros/humble/setup.bash; fi; \
+    mkdir -p /opt/zed_ws/src && cd /opt/zed_ws/src; \
+    fetch_tar() { curl -fsSL "$1" | tar -xz; }; \
+    fetch_tar "https://github.com/stereolabs/zed-ros2-interfaces/archive/refs/tags/${ZED_INTERFACES_TAG}.tar.gz"; \
+    fetch_tar "https://github.com/stereolabs/zed-ros2-wrapper/archive/refs/tags/${ZED_WRAPPER_TAG}.tar.gz"; \
+    rm -rf zed-ros2-wrapper-*/zed_debug; \
+    have_pkg() { ros2 pkg prefix "$1" >/dev/null 2>&1; }; \
+    have_pkg xacro || fetch_tar "https://github.com/ros/xacro/archive/refs/tags/2.0.8.tar.gz"; \
+    have_pkg diagnostic_updater || fetch_tar "https://github.com/ros/diagnostics/archive/refs/tags/4.0.0.tar.gz"; \
+    have_pkg angles || fetch_tar "https://github.com/ros/angles/archive/refs/tags/1.15.0.tar.gz"; \
+    have_pkg nmea_msgs || fetch_tar "https://github.com/ros-drivers/nmea_msgs/archive/refs/tags/2.0.0.tar.gz"; \
+    have_pkg geographic_msgs || { \
+      fetch_tar "https://github.com/ros-geographic-info/geographic_info/archive/refs/tags/1.0.6.tar.gz"; \
+      mv geographic_info-1.0.6/geographic_msgs ./geographic_msgs; \
+      rm -rf geographic_info-1.0.6; \
+    }; \
+    have_pkg backward_ros || fetch_tar "https://github.com/pal-robotics/backward_ros/archive/refs/tags/1.0.7.tar.gz"; \
+    have_pkg robot_localization || fetch_tar "https://github.com/cra-ros-pkg/robot_localization/archive/refs/tags/3.5.3.tar.gz"; \
+    cd /opt/zed_ws; \
+    colcon build --merge-install --parallel-workers ${BUILD_JOBS} \
+      --cmake-args \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_TESTING=OFF \
+        -DCMAKE_LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
+        -DCMAKE_CXX_FLAGS="-Wl,--allow-shlib-undefined" \
+      --no-warn-unused-cli; \
+    rm -rf /opt/zed_ws/build /opt/zed_ws/log /opt/zed_ws/src'
+
+# 5. Unified entrypoint sourcing ROS 2 Humble -> /opt/zed_ws -> /patrol_ws.
+RUN printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'set -e' \
+    'if [ -f /opt/ros/humble/install/setup.bash ]; then source /opt/ros/humble/install/setup.bash; else source /opt/ros/humble/setup.bash; fi' \
+    'if [ -f /opt/zed_ws/install/setup.bash ]; then source /opt/zed_ws/install/setup.bash; fi' \
+    'if [ -f /patrol_ws/install/setup.bash ]; then source /patrol_ws/install/setup.bash; fi' \
+    'exec "$@"' \
+    > /usr/local/bin/patrol_zed_entrypoint.sh \
+    && chmod +x /usr/local/bin/patrol_zed_entrypoint.sh \
+    && printf '\n[ -f /opt/ros/humble/install/setup.bash ] && source /opt/ros/humble/install/setup.bash || source /opt/ros/humble/setup.bash\n[ -f /opt/zed_ws/install/setup.bash ] && source /opt/zed_ws/install/setup.bash\n[ -f /patrol_ws/install/setup.bash ] && source /patrol_ws/install/setup.bash\n' >> /root/.bashrc
+
+WORKDIR /patrol_ws
+ENTRYPOINT ["/usr/local/bin/patrol_zed_entrypoint.sh"]
+CMD ["bash"]

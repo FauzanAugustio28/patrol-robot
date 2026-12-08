@@ -1,0 +1,115 @@
+# Stereolabs ZED SDK 5.2 + zed-ros2-wrapper (v5.2.2) + ROS 2 Humble for Laptop (Ubuntu x86_64 GPU)
+# Base image ships ZED SDK 5.2, CUDA 12.8, and TensorRT 10.9 on Ubuntu 22.04 Jammy.
+ARG BASE_IMAGE=stereolabs/zed:5.2-devel-cuda12.8-ubuntu22.04
+FROM ${BASE_IMAGE}
+
+ARG ZED_WRAPPER_TAG=v5.2.2
+ARG ZED_INTERFACES_TAG=5.2.1
+ARG BUILD_JOBS=4
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ROS_DISTRO=humble \
+    CMAKE_PREFIX_PATH=/usr/local/zed \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,video,utility,graphics
+
+# 1. Configure ROS 2 Humble apt repository on Ubuntu 22.04 Jammy.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gnupg2 \
+    locales \
+    lsb-release \
+    software-properties-common \
+    && locale-gen en_US en_US.UTF-8 \
+    && update-locale LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 \
+    && add-apt-repository universe \
+    && curl -fsSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
+       -o /usr/share/keyrings/ros-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu jammy main" \
+       > /etc/apt/sources.list.d/ros2.list \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV LANG=en_US.UTF-8 \
+    LC_ALL=en_US.UTF-8
+
+# 2. Install ROS 2 Humble minimal packages + zed-ros2-wrapper deps + cython3.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    cython3 \
+    git \
+    iputils-ping \
+    joystick \
+    libopencv-dev \
+    nlohmann-json3-dev \
+    python3-colcon-common-extensions \
+    python3-pip \
+    ros-humble-backward-ros \
+    ros-humble-cv-bridge \
+    ros-humble-diagnostic-updater \
+    ros-humble-geographic-msgs \
+    ros-humble-geometry-msgs \
+    ros-humble-image-transport \
+    ros-humble-launch-ros \
+    ros-humble-nav-msgs \
+    ros-humble-nmea-msgs \
+    ros-humble-rclcpp-components \
+    ros-humble-robot-localization \
+    ros-humble-robot-state-publisher \
+    ros-humble-ros-base \
+    ros-humble-sensor-msgs \
+    ros-humble-std-srvs \
+    ros-humble-tf2-geometry-msgs \
+    ros-humble-tf2-ros \
+    ros-humble-xacro \
+    usbutils \
+    v4l-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# 3. Pin numpy<2 (cv_bridge Humble ABI) & install ultralytics without touching PyTorch if present.
+RUN python3 -m pip install --no-cache-dir \
+    "numpy<2" \
+    "cython<3" \
+    pyyaml \
+    tqdm \
+    psutil \
+    pillow \
+    requests \
+    scipy \
+    matplotlib \
+    && python3 -m pip install --no-cache-dir --no-deps ultralytics ultralytics-thop \
+    && rm -rf /usr/local/zed/resources/*
+
+# 4. Build zed-ros2-wrapper (Release, tests off) into /opt/zed_ws and purge build/src.
+RUN bash -c 'set -euo pipefail; \
+    source /opt/ros/humble/setup.bash; \
+    mkdir -p /opt/zed_ws/src && cd /opt/zed_ws/src; \
+    curl -fsSL "https://github.com/stereolabs/zed-ros2-interfaces/archive/refs/tags/${ZED_INTERFACES_TAG}.tar.gz" | tar -xz; \
+    curl -fsSL "https://github.com/stereolabs/zed-ros2-wrapper/archive/refs/tags/${ZED_WRAPPER_TAG}.tar.gz" | tar -xz; \
+    rm -rf zed-ros2-wrapper-*/zed_debug; \
+    cd /opt/zed_ws; \
+    colcon build --merge-install --parallel-workers ${BUILD_JOBS} \
+      --cmake-args \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_TESTING=OFF \
+        -DCMAKE_LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
+        -DCMAKE_CXX_FLAGS="-Wl,--allow-shlib-undefined" \
+      --no-warn-unused-cli; \
+    rm -rf /opt/zed_ws/build /opt/zed_ws/log /opt/zed_ws/src'
+
+# 5. Unified entrypoint matching Jetson container.
+RUN printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'set -e' \
+    'source /opt/ros/humble/setup.bash' \
+    'if [ -f /opt/zed_ws/install/setup.bash ]; then source /opt/zed_ws/install/setup.bash; fi' \
+    'if [ -f /patrol_ws/install/setup.bash ]; then source /patrol_ws/install/setup.bash; fi' \
+    'exec "$@"' \
+    > /usr/local/bin/patrol_zed_entrypoint.sh \
+    && chmod +x /usr/local/bin/patrol_zed_entrypoint.sh \
+    && printf '\nsource /opt/ros/humble/setup.bash\n[ -f /opt/zed_ws/install/setup.bash ] && source /opt/zed_ws/install/setup.bash\n[ -f /patrol_ws/install/setup.bash ] && source /patrol_ws/install/setup.bash\n' >> /root/.bashrc
+
+WORKDIR /patrol_ws
+ENTRYPOINT ["/usr/local/bin/patrol_zed_entrypoint.sh"]
+CMD ["bash"]

@@ -51,7 +51,7 @@ dataset/
 datasets/
 runs/
 
-# YOLOv11s model weights, TensorRT artifacts & Laptop venv
+# YOLOv11s model weights, TensorRT artifacts, ZED local caches & Laptop venv
 models/*.pt
 models/*.onnx
 models/*.engine
@@ -65,3 +65,8 @@ models/*.cache
 *.plan
 *.cache
 .venv-yolo/
+.zed_resources/
+.zed_settings/
+*.svo
+*.svo2
+*.area
