@@ -19,48 +19,114 @@ Workspace ROS 2 (C++17) dan firmware STM32F407VGTX (`PatrolSTM`) untuk robot pat
 | IP STM32 (W5500) | `192.168.0.50/24` (`NET_IP` di `config.h`, parameter `stm_ip`) |
 | Port & Paket UDP | Perintah `PC -> STM32`: UDP `5000` (`CmdPacket`, 10 byte); Telemetri `STM32 -> PC`: UDP `5001` (`TelemPacket`, 54 byte); little-endian + checksum XOR |
 
-### Topik, Service, dan Argumen Launch
+### Peta Kontrak Topik ROS 2, Service, & Argumen Launch
 
-| Interface | Nama | Tipe | Keterangan |
+#### 1. Topik Low-Level (`patrol_bridge_node` ↔ `patrol_integrator_node`)
+
+| Topik | Tipe Pesan | Publisher | Subscriber | Frekuensi & Peran |
+| --- | --- | --- | --- | --- |
+| `/odom` | `nav_msgs/msg/Odometry` | `patrol_bridge` | `patrol_integrator` | ~20 Hz — Odometri murni encoder (`dt` dari `tick_ms` STM32; TF `odom -> base_link` diterbitkan bridge saat `use_integrator:=false` atau `use_ekf:=false`) |
+| `/imu/data` | `sensor_msgs/msg/Imu` | `patrol_bridge` | `patrol_integrator` | ~20 Hz — Orientasi & gyro/akselerasi BNO08x + TF statis `base_link -> imu_link` |
+| `/low_level/status` | `std_msgs/msg/String` (JSON) | `patrol_bridge` | `patrol_integrator` | ~20 Hz — Status hardware MCU (`seq`, `tick_ms`, `mode`, `flags`, `pwm_l/r`, `rpm_l/r`, `vx`, `estop_hw`, `watchdog`) |
+| `/low_level/fault_bits` | `std_msgs/msg/UInt16` | `patrol_bridge` | Monitor / diagnostik | ~20 Hz — Bitmask fault hardware MCU (`ESTOP`, `BUMPER`, `IMU_FAULT`, `MOTOR_FAULT`) |
+| `/low_level/battery_v` | `std_msgs/msg/Float32` | BMS / ADC opsional | `patrol_integrator` | Opsional — Tegangan baterai (V) untuk `batt_0v2` & ambang `BATT_LOW` / `BATT_CRITICAL` |
+| `/low_level/cmd_vel` | `geometry_msgs/msg/Twist` | `patrol_integrator` | `patrol_bridge` *(saat `use_integrator:=true`)* | 50 Hz — Perintah kecepatan akhir hasil *priority arbiter* menuju hardware watchdog & STM32 |
+| `/low_level/estop` | `std_msgs/msg/Bool` | `patrol_integrator` | `patrol_bridge` | On-change + 10 Hz — Sinyal E-STOP *latched* agar bridge mengunci `v=0, w=0` & menolak `AUTO`/`DIAG` |
+| `/low_level/cmd` | `std_msgs/msg/String` | `patrol_integrator` | `patrol_bridge` | On-event — Perintah diskrit MCU (`MANUAL`, `AUTO`, `DIAG:<0..8>`, `RESET`) |
+| `/wheel_rpm`, `/patrol/current`, `/patrol/flags`, `/patrol/mode` | `Float32MultiArray`, `UInt8` | `patrol_bridge` | Monitor / diagnostik | ~20 Hz — Telemetri diagnostik kanal roda, arus ACS758, flag bitmask, & mode firmware |
+| `/patrol/diag` | `std_msgs/msg/UInt8` | Operator / uji | `patrol_bridge` | On-event — Uji satu kanal PWM (`1..8`, ditolak bila E-STOP aktif) |
+
+#### 2. Topik Integrator (Lokalisasi, Persepsi, & Masukan Kendali)
+
+| Topik | Tipe Pesan | Publisher | Subscriber | Frekuensi & Peran |
+| --- | --- | --- | --- | --- |
+| `/cmd_vel` | `geometry_msgs/msg/Twist` | Autonomy / Remote Laptop | `patrol_integrator` *(atau `patrol_bridge` saat `use_integrator:=false`)* | Masukan kecepatan remote/otonom; **bebas *topic loop*** karena jalur output arbiter selalu lewat `/low_level/cmd_vel` |
+| `/gps/fix`, `/gps/hdop`, `/gps/satellites` | `NavSatFix`, `Float32`, `Int32` | `patrol_gps_driver` / eksternal | `patrol_integrator` | 1–10 Hz — Plug-and-play GPS non-RTK (fusi EKF + `dlat`/`dlon`/`hacc`/`sat_fix` + geofence) |
+| `/robot/heading` | `std_msgs/msg/Float64` | Sumber eksternal opsional | `patrol_integrator` | Opsional — Heading langsung cadangan saat IMU tidak aktif |
+| `/perception/detections_json` | `std_msgs/msg/String` | `patrol_perception` (standby) | `patrol_integrator` | ≤15 Hz — Deteksi 2D USB UVC YOLOv11s -> `persons_now`, `cnt_person`, `PERSON_ALARM`, `CAM_FAULT` |
+| `/odometry/filtered` | `nav_msgs/msg/Odometry` | `patrol_integrator` *(saat `use_ekf:=true`)* | Nav2 / Monitor | 20 Hz — Pose & kecepatan Dual 2D EKF + TF `map -> odom -> base_link` |
+| `/odometry/gps` | `nav_msgs/msg/Odometry` | `patrol_integrator` | Monitor | On GPS fix — Posisi GPS ENU setelah datum terkunci |
+| `/integrator/state` | `std_msgs/msg/String` (JSON) | `patrol_integrator` | Monitor | 20 Hz — State terpadu (`ekf_enabled`, `fsm`, `control`, `perception`, `gps`, `imu`, `ekf`, `odom`) |
+| `/integrator/heading_deg` | `std_msgs/msg/Float64` | `patrol_integrator` | Monitor | 20 Hz — Heading fusi `[0, 360)` derajat (EKF -> heading langsung -> IMU) |
+
+#### 3. Topik Komunikasi (`patrol_integrator_node` ↔ `patrol_bridge_node` / GCS) & Service
+
+| Interface | Nama | Tipe | Kepemilikan & Peran |
 | --- | --- | --- | --- |
-| Sub (`bridge`) | `/cmd_vel` | `geometry_msgs/msg/Twist` | Fallback kecepatan linear/angular remote/otonom (timeout `0.5` s; prioritas di bawah E-STOP & joystick lokal) |
-| Sub (`bridge`) | `/patrol/diag`, `/patrol/battery_voltage` | `UInt8`, `Float32` | Uji satu kanal PWM (`1..8`), tegangan baterai opsional untuk `batt_0v2` & `BATT_LOW`/`BATT_CRITICAL` |
-| Sub opsional (`bridge`) | `/gps/fix`, `/gps/hdop`, `/gps/satellites`, `/perception/detections_json` | `NavSatFix`, `Float32`, `Int32`, `String` | Sumber agregasi telemetri kompak (`dlat`/`dlon`/`hacc`/`sat_fix`, `persons_now`, `cnt_person`, `GEOFENCE`, `CAM_FAULT`) |
-| Pub (`bridge`) | `/imu/data` + TF statis `base_link -> imu_link` | `sensor_msgs/msg/Imu` | Orientasi & gyro/akselerasi BNO08x (heading kompas -> yaw ROS REP-103 ENU) |
-| Pub (`bridge`) | `/odom` (+ TF `odom -> base_link` saat `use_integrator:=false`) | `nav_msgs/msg/Odometry` | Odometri murni encoder (`dt` dari `tick_ms` STM32, tanpa double-counting IMU) |
-| Pub (`bridge`) | `/wheel_rpm` | `std_msgs/msg/Float32MultiArray` | RPM 4 roda `[FL, RL, FR, RR]` |
-| Pub (`bridge`) | `/patrol/current` | `std_msgs/msg/Float32MultiArray` | Arus 2 kanal ACS758 (saat flag `ACS_OK` aktif) |
-| Pub (`bridge`) | `/patrol/flags`, `/patrol/mode` | `std_msgs/msg/UInt8` | Bitmask status firmware & mode (`0=MANUAL`, `1=AUTO`) |
-| Pub (`bridge`) | `/patrol/telemetry_raw`, `/patrol/telemetry_json` | `UInt8MultiArray` (40 B), `String` (*lazy*) | Paket telemetri biner kompak ber-CRC16 (35 B payload + SOF/LEN/CRC) & JSON monitoring |
-| Service (`bridge`) | `/patrol/set_manual`, `/patrol/set_auto`, `/patrol/set_estop`, `/patrol/clear_estop` | `std_srvs/srv/Trigger` | Pindah mode robot (R1=`btn 5`, R2=`btn 7`) & kendali *latched* E-STOP (Circle/B=`btn 2`, reset Start=`btn 9`) |
-| Pub (`integrator`) | `/odometry/filtered` + TF `map -> odom -> base_link` | `nav_msgs/msg/Odometry` | Estimasi Dual 2D EKF (`LOCAL_EKF` IMU+Encoder; otomatis `GLOBAL_EKF` saat GPS valid) |
-| Pub (`integrator`) | `/odometry/gps`, `/integrator/state`, `/integrator/heading_deg` | `Odometry`, `String` (JSON), `Float64` | Posisi ENU GPS (saat fix valid), status kesehatan & mode lokalisasi, heading fusi `[0, 360)` |
-| Sub opsional (`integrator`) | `/gps/fix`, `/gps/hdop`, `/gps/satellites`, `/robot/heading` | `NavSatFix`, `Float32`, `Int32`, `Float64` | Plug-and-play GPS non-RTK (aman bila belum tersedia, tanpa error/spam log) |
-| Pub opsional (`gps_driver`) | `/gps/fix`, `/gps/hdop`, `/gps/satellites` | `NavSatFix`, `Float32`, `Int32` | Driver serial GPS non-RTK NMEA/UBX (`use_gps_driver:=true`, default `false`) |
-| Standby (`perception`) | `/perception/detections_json`, `/perception/debug_image` | `String` (JSON 2D), `Image` (*lazy*) | Deteksi objek 2D RGB YOLOv11s C++17 untuk kamera USB UVC (`rclcpp_components`, *on-demand*) |
+| Pub (`integrator`) -> Sub (`bridge`) | `/comm/telemetry_raw` | `std_msgs/msg/UInt8MultiArray` (40 B) | 10 Hz — Frame biner kompak ber-CRC16 siap kirim; diteruskan `patrol_bridge` ke GCS UDP jika `comm_enabled:=true` |
+| Pub (`integrator`) | `/comm/telemetry_json` | `std_msgs/msg/String` (*lazy*) | 10 Hz — Representasi JSON seluruh field paket telemetri untuk inspeksi cepat Laptop/Jetson |
+| Pub (`bridge` / operator) -> Sub (`integrator`) | `/comm/cmd` | `std_msgs/msg/String` | On-event — Perintah GCS/operator (`ESTOP`, `CLEAR_ESTOP`, `MANUAL`, `AUTO`, `DIAG:<n>`, `RESET`, `RESET_COUNTERS`) |
+| Service (`bridge`) | `/patrol/set_manual`, `/patrol/set_auto` | `std_srvs/srv/Trigger` | Pindah mode STM32 (`BTN_MANUAL` / `BTN_AUTO`; `AUTO` ditolak saat E-STOP aktif) |
+| Service (`integrator`) | `/patrol/set_estop`, `/patrol/clear_estop` | `std_srvs/srv/Trigger` | Aktivasi & reset aman *latched* E-STOP (reset mensyaratkan tombol E-STOP lepas & stik tengah) |
 
-**Argumen `patrol.launch.py`:** `stm_ip:=192.168.0.50`, `joystick_enabled:=true`, `manual_dev:=auto` (atau `/dev/input/js0`), `manual_x:=0`, `manual_y:=1`, `btn_deadman:=4`, `btn_manual:=5`, `btn_turbo:=6`, `btn_auto:=7`, `btn_slow:=0`, `btn_estop:=2`, `btn_estop_reset:=9`, `require_deadman:=true`, `deadzone:=0.12`, `invert_x:=true`, `invert_y:=true`, `wheel_radius:=0.05`, `track_width:=0.30`, `rpm_target:=100.0`, `robot_id:=1`, `telemetry_hz:=10.0`, `use_integrator:=true`, `imu_yaw_offset_deg:=0.0`, `max_hdop:=5.0`, `use_gps_driver:=false`, `gps_port:=/dev/ttyACM0`, `gps_baudrate:=9600`, `gps_min_satellites:=6`.
+**Argumen `patrol.launch.py`:**
+- **Bridge (Hardware & Transport):** `stm_ip:=192.168.0.50`, `cmd_vel_timeout:=0.5`, `wheel_radius:=0.05`, `track_width:=0.30`, `rpm_target:=100.0`, `imu_yaw_offset_deg:=0.0`, `comm_enabled:=false`, `gcs_ip:=""`, `gcs_telem_port:=5010`, `gcs_cmd_port:=5011`.
+- **Integrator (Koordinator Pusat):** `use_integrator:=true`, `use_ekf:=true`, `joystick_enabled:=true`, `manual_dev:=auto`, `manual_x:=0`, `manual_y:=1`, `btn_deadman:=4`, `btn_manual:=5`, `btn_turbo:=6`, `btn_auto:=7`, `btn_slow:=0`, `btn_estop:=2`, `btn_estop_reset:=9`, `require_deadman:=true`, `deadzone:=0.12`, `invert_x:=true`, `invert_y:=true`, `joy_disconnect_hold_sec:=1.0`, `protocol_version:=1`, `robot_id:=1`, `telemetry_hz:=10.0`, `mcu_timeout_sec:=0.5`, `cam_timeout_sec:=3.0`, `person_cooldown_sec:=5.0`, `batt_low_v:=21.6`, `batt_critical_v:=19.8`, `geofence_radius_m:=0.0`, `ref_lat:=""`, `ref_lon:=""`, `max_hdop:=5.0`.
+- **GPS Serial Opsional:** `use_gps_driver:=false`, `gps_port:=/dev/ttyACM0`, `gps_baudrate:=9600`, `gps_min_satellites:=6`.
 
 ---
 
-## 2. Diagram Arsitektur & Kontrak GPS Non-RTK Plug-and-Play
+## 2. Diagram Arsitektur, Protokol Telemetri Kompak, & Kontrak GPS Non-RTK
 
 ```mermaid
 flowchart LR
-    JS["/dev/input/js*<br/>(USB / Bluetooth Hotplug)"] --> BRIDGE["patrol_bridge_node<br/>(50 Hz: Joystick Arbiter + Low-Level Telemetry + UDP)"]
-    CMD["/cmd_vel<br/>(Remote Laptop / Autonomy)"] -.-> BRIDGE
-    BRIDGE -->|"UDP 5000<br/>CmdPacket (10 B)"| STM["STM32F407 + W5500<br/>192.168.0.50"]
-    STM -->|"UDP 5001<br/>TelemPacket (54 B)"| BRIDGE
+    JS["/dev/input/js*<br/>(USB / Bluetooth Hotplug)"] --> INT
+    CMD["/cmd_vel<br/>(Autonomy / Remote)"] --> INT
+    GPS["GPS Non-RTK / Driver"] -.->|"/gps/fix, /gps/hdop, /gps/satellites"| INT
+    PERC["patrol_perception<br/>(USB UVC YOLOv11s)"] -.->|"/perception/detections_json"| INT
+    BATT["BMS / ADC (opsional)"] -.->|"/low_level/battery_v"| INT
 
-    BRIDGE -->|"/imu/data, /odom<br/>TF statis base_link->imu_link"| INT["patrol_integrator_node<br/>(Dual 2D EKF: Local + Global)"]
-    GPS["GPS Non-RTK / Driver<br/>(plug-and-play, akurasi 2-5 m)"] -.->|"/gps/fix, /gps/hdop, /gps/satellites"| INT
-    GPS -.-> BRIDGE
-    PERC["patrol_perception<br/>(USB UVC YOLOv11s)"] -.->|"/perception/detections_json"| BRIDGE
-    BRIDGE --> TELEM["/patrol/telemetry_raw (40 B CRC16)<br/>/patrol/telemetry_json"]
-    INT --> OUT["/odometry/filtered, /odometry/gps<br/>TF map->odom->base_link<br/>/integrator/state, /integrator/heading_deg"]
+    INT["patrol_integrator_node<br/>(Koordinator Pusat: Localization EKF +<br/>Perception + Joystick Arbiter + Health/FSM/Telemetry)"]
+    BRIDGE["patrol_bridge_node<br/>(Murni Hardware I/O + Watchdog + GCS Transport)"]
+
+    INT -->|"/low_level/cmd_vel, /low_level/estop, /low_level/cmd"| BRIDGE
+    BRIDGE -->|"/odom, /imu/data, /low_level/status"| INT
+    BRIDGE -->|"UDP 5000 CmdPacket (10 B)"| STM["STM32F407 + W5500<br/>192.168.0.50"]
+    STM -->|"UDP 5001 TelemPacket (54 B)"| BRIDGE
+
+    INT -->|"/comm/telemetry_raw (40 B CRC16)"| BRIDGE
+    BRIDGE -.->|"/comm/cmd"| INT
+    BRIDGE <-.->|"UDP 5010/5011 (opsional)"| GCS["Ground Control Station"]
+
+    INT --> OUT["/odometry/filtered, /odometry/gps, TF map->odom->base_link<br/>/integrator/state, /integrator/heading_deg, /comm/telemetry_json"]
 ```
 
-- **Dual 2D EKF (C++17 murni tanpa dependensi eksternal):** `ekf_odom` memfusi kecepatan encoder (`/odom.twist`) + gyro Z & yaw magnetometer (`/imu/data`) untuk TF `odom -> base_link` yang halus; `ekf_map` menambahkan fusi posisi GPS ENU untuk `/odometry/filtered` dan TF `map -> odom`. Tanpa GPS, `map -> odom` bernilai identitas (`LOCAL_EKF`). Saat GPS valid pertama masuk, datum ENU terkunci otomatis di pose EKF saat itu (*zero-jump*) dan berpindah ke `GLOBAL_EKF` (`OK`).
+- **Pemisahan Tanggung Jawab (*Separation of Concerns*):**
+  - `patrol_bridge_node` **murni** lapisan I/O hardware STM32F4 & transport komunikasi UDP GCS dengan *hardware safety watchdog* (`cmd_vel_timeout`). Jika `patrol_integrator_node` mati paksa saat robot bergerak, watchdog langsung mengirim `v=0, w=0` ke STM32F4 secara deterministik. Saat `use_integrator:=false`, `patrol_bridge_node` langsung menerima `/cmd_vel` dan menerbitkan TF `odom -> base_link`.
+  - `patrol_integrator_node` mengoordinasikan 4 sub-integrator RAII secara sinkron dalam satu *executor* (bebas *race condition*): **Localization** (Dual 2D EKF, dapat di-bypass via `use_ekf:=false` tanpa mematikan sub-integrator lain), **Perception**, **Joystick & Priority Arbiter** (50 Hz), serta **Health, FSM & Compact Telemetry** (10 Hz).
+- **Dual 2D EKF Bebas *Double-Counting* IMU (C++17 murni):** `ekf_odom` hanya memfusi kecepatan encoder (`/odom.twist`) + `gyro_z` IMU (`/imu/data.angular_velocity.z`) setelah penyelarasan awal yaw satu kali sehingga bebas *double-counting* yaw IMU dan menjaga kontinuitas lokal `odom -> base_link` sesuai REP-105; `ekf_map` memfusi yaw absolut IMU terdekorrelasi (`imu_yaw_decorr_scale = 2.5`, digerbang terhadap `ekf_map_.yaw()`) + posisi GPS ENU + GPS COG untuk `/odometry/filtered` dan TF `map -> odom`.
+
+### Format Byte-Level Protokol Telemetri Kompak (40 Byte, Little-Endian, CRC-16/CCITT-FALSE)
+
+Frame wire total **40 byte** (`SOF[2] + LEN[1] + PAYLOAD[35] + CRC16[2]`):
+
+| Offset Frame | Offset Payload | Field | Tipe | Ukuran | Satuan / Skala & Sumber di `patrol_integrator_node` |
+| --- | --- | --- | --- | --- | --- |
+| `0..1` | — | `sof0`, `sof1` | `uint8_t[2]` | 2 B | Header sinkronisasi `0x50 ('P')`, `0x54 ('T')` |
+| `2` | — | `length` | `uint8_t` | 1 B | Panjang payload tetap `35` (`0x23`) |
+| `3` | `0` | `ver_id` | `uint8_t` | 1 B | `[7:4]` `protocol_version` (`0..15`), `[3:0]` `robot_id` (`0..15`) |
+| `4` | `1` | `seq` | `uint8_t` | 1 B | *Rolling sequence counter* `0..255` (*wrap-around*) |
+| `5` | `2` | `fsm_state` | `uint8_t` | 1 B | `0=INIT, 1=IDLE, 2=MANUAL, 3=AUTO, 4=FAULT, 5=ESTOP` |
+| `6` | `3` | `fsm_reason` | `uint8_t` | 1 B | Kode alasan transisi/fault (`0=NONE` .. `12=PERSON_ALERT`) |
+| `7..8` | `4..5` | `status_bits` | `uint16_t` | 2 B | Bitmask 16-bit kesehatan subsistem (Bit `0..10` aktif, `11..15` reserved `0`) |
+| `9..10` | `6..7` | `cnt_bumper` | `uint16_t` | 2 B | Penghitung kumulatif benturan (`kFlagImpact`, *cooldown* & saturasi) |
+| `11..12` | `8..9` | `cnt_stall` | `uint16_t` | 2 B | Penghitung kumulatif *motor stall* (`|pwm| >= thresh` & `rpm <= thresh`) |
+| `13..14` | `10..11` | `cnt_person` | `uint16_t` | 2 B | Penghitung kumulatif deteksi orang (*rising-edge* + *cooldown*) |
+| `15` | `12` | `persons_now` | `uint8_t` | 1 B | Jumlah orang pada frame `/perception/detections_json` terbaru (`0..255`) |
+| `16..19` | `13..16` | `dlat` | `int32_t` | 4 B | `(lat - ref_lat) × 10⁶` (satuan `1e-6°`, *bounds-clamped*) |
+| `20..23` | `17..20` | `dlon` | `int32_t` | 4 B | `(lon - ref_lon) × 10⁶` (satuan `1e-6°`, *bounds-clamped*) |
+| `24..25` | `21..22` | `hacc` | `uint16_t` | 2 B | Akurasi horizontal 1-sigma dalam **cm** (`0.01 m/LSB`; `0xFFFF` = tidak diketahui) |
+| `26` | `23` | `sat_fix` | `uint8_t` | 1 B | `[7:5]` `fix_type` (`0..7`), `[4:0]` jumlah satelit (`0..31`) |
+| `27..28` | `24..25` | `vx` | `int16_t` | 2 B | Kecepatan linear dalam **cm/s** (EKF `vx` jika `use_ekf:=true`, else `/odom`) |
+| `29..30` | `26..27` | `yaw_rate` | `int16_t` | 2 B | Laju yaw dalam **°/s** (`/imu/data` gyro Z, fallback EKF `wz`) |
+| `31..32` | `28..29` | `heading` | `uint16_t` | 2 B | Heading kompas terfusi dalam **0,01°** `[0..35999]` (`0`=Utara, CW) |
+| `33..34` | `30..31` | `pitch` | `int16_t` | 2 B | Sudut pitch dalam **0,01°** `[-18000..18000]` (dari `/imu/data`) |
+| `35..36` | `32..33` | `roll` | `int16_t` | 2 B | Sudut roll dalam **0,01°** `[-18000..18000]` (dari `/imu/data`) |
+| `37` | `34` | `batt_0v2` | `uint8_t` | 1 B | Tegangan baterai dalam **0,2 V/LSB** (`0,0..51,0 V`, dari `/low_level/battery_v`) |
+| `38..39` | — | `crc16` | `uint16_t` | 2 B | CRC-16/CCITT-FALSE (`poly=0x1021`, `init=0xFFFF`) atas byte `0..37`, little-endian |
+
+**Peta 16-bit `status_bits`:** `bit0=ESTOP`, `bit1=BUMPER`, `bit2=STALL`, `bit3=BATT_LOW`, `bit4=BATT_CRITICAL`, `bit5=IMU_FAULT`, `bit6=GPS_FAULT`, `bit7=CAM_FAULT`, `bit8=MOTOR_FAULT`, `bit9=PERSON_ALARM`, `bit10=GEOFENCE`, `bit11..15=Reserved (0)`.
+
 - **Kontrak Integrasi GPS Non-RTK Plug-and-Play** (siap dipakai tanpa ubah kode Integrator; disesuaikan untuk GPS non-RTK berakurasi nominal **2–5 meter** yang rentan *multipath* dan *drift* saat diam):
   - `/gps/fix` (`sensor_msgs/msg/NavSatFix`): `status.status >= 0` (`STATUS_FIX`), `latitude` & `longitude` WGS84 derajat desimal valid (bukan `NaN`/Null Island `(0,0)`), `position_covariance_type = 0` jika memakai `/gps/hdop` (atau `1`/`2` dengan variansi Timur `[0]` & Utara `[4]` dalam $\text{m}^2$ sebagai *fallback*).
   - `/gps/hdop` (`std_msgs/msg/Float32`): `data` nilai HDOP tanpa satuan (`> 0.0` dan `<= max_hdop`, default `5.0`), otomatis dipetakan ke kovariansi EKF $\sigma = \max(1.5,\; \text{HDOP} \times 1.5)\text{ m}$ (`gps_min_std_m = 1.5` m sebagai batas bawah realistis non-RTK agar EKF tidak terlalu percaya pada jitter meter-level).
@@ -207,7 +273,7 @@ Untuk mengakses desktop dan terminal NVIDIA Jetson secara *headless* (tanpa moni
 
 ## 5. Konfigurasi Kontroler (Wired USB & Wireless Bluetooth)
 
-Baik kontroler **Wired (USB)** maupun **Wireless (Bluetooth via BlueZ di OS host)** diekspos oleh kernel Linux sebagai perangkat `/dev/input/js*`. Integrator joystick (`patrol_bridge::JoystickIntegrator`) berjalan langsung di dalam loop 50 Hz `patrol_bridge_node` (tanpa node/proses terpisah) dengan default `manual_dev:=auto` (memindai `/dev/input/js0..js15` secara non-blocking, atau path eksplisit `manual_dev:=/dev/input/js0`).
+Baik kontroler **Wired (USB)** maupun **Wireless (Bluetooth via BlueZ di OS host)** diekspos oleh kernel Linux sebagai perangkat `/dev/input/js*`. Integrator joystick (`patrol_bridge::JoystickIntegrator`) berjalan di dalam koordinator pusat `patrol_integrator_node` (50 Hz non-blocking, menerbitkan perintah hasil arbiter ke `/low_level/cmd_vel` dan `/low_level/estop`) dengan default `manual_dev:=auto` (memindai `/dev/input/js0..js15`, atau path eksplisit `manual_dev:=/dev/input/js0`).
 
 ### A. Mode Wired (USB)
 
@@ -256,15 +322,15 @@ Sebagian gamepad memiliki nomor *axis* atau tombol (`R1`/`R2`) berbeda antara mo
 # btn_slow:=0 (Square/A)  btn_estop:=2 (Circle/B)  btn_estop_reset:=9 (Start)
 # require_deadman:=true  deadzone:=0.12  invert_x:=true  invert_y:=true
 
-# Contoh jika mode Bluetooth memetakan R1=4, R2=5 dan perangkat muncul di js1:
+# Contoh jika mode Bluetooth memetakan R1=4, R2=5 dan perangkat muncul di js1 (tanpa EKF):
 ros2 launch patrol_bridge patrol.launch.py \
-  use_integrator:=false \
+  use_ekf:=false \
   manual_dev:=auto \
   btn_deadman:=6 btn_manual:=4 btn_auto:=5
 
 # Contoh mengunci path eksplisit dan mengubah arah axis / deadzone:
 ros2 launch patrol_bridge patrol.launch.py \
-  use_integrator:=false \
+  use_ekf:=false \
   manual_dev:=/dev/input/js0 \
   manual_x:=0 manual_y:=1 deadzone:=0.15 invert_x:=true invert_y:=true
 ```
@@ -310,15 +376,18 @@ Gunakan alur berikut untuk menguji robot langsung dari laptop ke STM32 (tanpa Je
 
 4. **Menjalankan Node ROS 2:**
    ```bash
-   # Mode kontrol manual (tanpa GPS/EKF):
-   ros2 launch patrol_bridge patrol.launch.py use_integrator:=false
-
-   # Mode penuh (dengan patrol_integrator_node):
+   # Mode penuh (Bridge + Integrator: Dual EKF + Joystick + Perception + Telemetry):
    ros2 launch patrol_bridge patrol.launch.py
 
-   # Contoh override argumen kontroler (sesuai argumen aktual patrol.launch.py; lihat Bagian 5C untuk remapping penuh):
+   # Mode kontrol manual + telemetri tanpa EKF (Joystick, Perception, FSM & Telemetry tetap aktif):
+   ros2 launch patrol_bridge patrol.launch.py use_ekf:=false
+
+   # Mode bridge murni (tanpa patrol_integrator_node; menerima /cmd_vel langsung & terbitkan TF odom->base_link):
+   ros2 launch patrol_bridge patrol.launch.py use_integrator:=false
+
+   # Contoh override argumen kontroler (lihat Bagian 5C untuk remapping penuh):
    ros2 launch patrol_bridge patrol.launch.py \
-     use_integrator:=false \
+     use_ekf:=false \
      manual_dev:=/dev/input/js0 \
      btn_manual:=5 btn_auto:=7 deadzone:=0.12
    ```
@@ -332,7 +401,9 @@ Gunakan alur berikut untuk menguji robot langsung dari laptop ke STM32 (tanpa Je
    ros2 topic list
    ros2 topic hz /imu/data
    ros2 topic hz /odom
-   ros2 topic echo /integrator/state                      # aktif saat use_integrator:=true
+   ros2 topic echo /low_level/status --once
+   ros2 topic echo /comm/telemetry_json --once            # aktif saat use_integrator:=true
+   ros2 topic echo /integrator/state --once               # aktif saat use_integrator:=true
    ```
 
 6. **Berhenti Aman:**
@@ -359,13 +430,16 @@ Bagian ini khusus untuk **operasional harian setelah reboot** bagi Jetson yang t
    ping -c 2 192.168.0.50
    ls -l /dev/input/js*
 
-   # Mode kontrol manual (tanpa GPS/EKF, paling hemat CPU/RAM):
-   ros2 launch patrol_bridge patrol.launch.py use_integrator:=false
-
-   # Atau mode penuh (dengan patrol_integrator_node):
+   # Mode penuh (Bridge + Integrator: Dual EKF + Joystick + Perception + Telemetry):
    ros2 launch patrol_bridge patrol.launch.py
+
+   # Mode manual + telemetri hemat CPU (EKF bypass, Joystick & Telemetry tetap aktif):
+   ros2 launch patrol_bridge patrol.launch.py use_ekf:=false
+
+   # Mode bridge murni (tanpa integrator, langsung /cmd_vel -> STM32):
+   ros2 launch patrol_bridge patrol.launch.py use_integrator:=false
    ```
-   *(Opsional satu baris langsung dari host Jetson tanpa masuk shell interaktif: `./scripts/run_docker.sh ros2 launch patrol_bridge patrol.launch.py use_integrator:=false`.)*
+   *(Opsional satu baris langsung dari host Jetson tanpa masuk shell interaktif: `./scripts/run_docker.sh ros2 launch patrol_bridge patrol.launch.py use_ekf:=false`.)*
 
 #### 2. Monitoring Telemetri di Terminal Kedua Jetson
 
@@ -383,7 +457,9 @@ docker exec -it <CONTAINER_ID_ATAU_NAMA> bash
 ros2 topic list
 ros2 topic hz /imu/data
 ros2 topic hz /odom
-ros2 topic echo /integrator/state                         # aktif saat use_integrator:=true
+ros2 topic echo /low_level/status --once
+ros2 topic echo /comm/telemetry_json --once                 # aktif saat use_integrator:=true
+ros2 topic echo /integrator/state --once                    # aktif saat use_integrator:=true
 ```
 
 #### 3. Prosedur Mematikan Jetson dengan Aman
@@ -458,16 +534,19 @@ Referensi cepat untuk pembaruan di laboratorium maupun di lapangan:
 Jalankan di terminal kedua (Laptop atau `docker exec` di Jetson) saat node aktif untuk memeriksa isi paket telemetri dan perpindahan mode:
 
 ```bash
-# Cek status firmware, mode, RPM roda, serta sampel odometri & IMU
-ros2 topic echo /patrol/flags
-ros2 topic echo /patrol/mode
-ros2 topic echo /wheel_rpm
+# Cek status low-level hardware, fault bits, telemetri kompak, & sampel odometri/IMU
+ros2 topic echo /low_level/status --once
+ros2 topic echo /low_level/fault_bits --once
+ros2 topic echo /comm/telemetry_json --once
+ros2 topic echo /wheel_rpm --once
 ros2 topic echo /odom --once
 ros2 topic echo /imu/data --once
 
-# Uji pindah mode lewat ROS 2 service
-ros2 service call /patrol/set_manual std_srvs/srv/Trigger {}
-ros2 service call /patrol/set_auto   std_srvs/srv/Trigger {}
+# Uji pindah mode & E-STOP lewat ROS 2 service atau /comm/cmd
+ros2 service call /patrol/set_manual  std_srvs/srv/Trigger {}
+ros2 service call /patrol/set_auto    std_srvs/srv/Trigger {}
+ros2 service call /patrol/set_estop   std_srvs/srv/Trigger {}
+ros2 service call /patrol/clear_estop std_srvs/srv/Trigger {}
 ```
 
 ### Troubleshooting

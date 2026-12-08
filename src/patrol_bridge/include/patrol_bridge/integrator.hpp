@@ -46,7 +46,9 @@ inline bool isValidLatLon(double lat_deg, double lon_deg) noexcept
          !(std::abs(lat_deg) < kNullIslandEpsDeg && std::abs(lon_deg) < kNullIslandEpsDeg);
 }
 
-inline bool quatToYaw(double qx, double qy, double qz, double qw, double & yaw_rad) noexcept
+inline bool quatToRpy(
+  double qx, double qy, double qz, double qw,
+  double & roll_rad, double & pitch_rad, double & yaw_rad) noexcept
 {
   constexpr double kMinQuatNormSq = 1e-12;
   if (!allFinite({qx, qy, qz, qw})) {return false;}
@@ -54,10 +56,21 @@ inline bool quatToYaw(double qx, double qy, double qz, double qw, double & yaw_r
   if (!std::isfinite(norm_sq) || norm_sq < kMinQuatNormSq) {return false;}
   const double inv = 1.0 / std::sqrt(norm_sq);
   const double x = qx * inv, y = qy * inv, z = qz * inv, w = qw * inv;
+  const double roll = std::atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y));
+  const double sinp = std::clamp(2.0 * (w * y - z * x), -1.0, 1.0);
+  const double pitch = std::asin(sinp);
   const double yaw = std::atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
-  if (!std::isfinite(yaw)) {return false;}
+  if (!allFinite({roll, pitch, yaw})) {return false;}
+  roll_rad = wrapPi(roll);
+  pitch_rad = cleanZero(pitch);
   yaw_rad = wrapPi(yaw);
   return true;
+}
+
+inline bool quatToYaw(double qx, double qy, double qz, double qw, double & yaw_rad) noexcept
+{
+  double r = 0.0, p = 0.0;
+  return quatToRpy(qx, qy, qz, qw, r, p, yaw_rad);
 }
 
 // WGS84 local tangent plane conversion (ENU: +X = East, +Y = North) using ellipsoid radii RM/RN.
@@ -153,8 +166,11 @@ struct IntegratorConfig
   double zupt_exit_debounce_sec = 0.2;
   double imu_yaw_gate_rad = 0.52;      // ~30 deg gate against brief magnetic spikes
   int imu_resync_rejects = 20;         // consistent gated IMU samples before smooth North lock
+  bool odom_fuse_abs_yaw = false;      // false: ekf_odom uses gyro_z+odom only (no IMU double-count)
+  double imu_yaw_decorr_scale = 2.5;   // variance inflation on ekf_map yaw when gyro_z also fused
   double default_imu_yaw_var = 0.02, default_imu_gz_var = 0.005;
   double default_odom_vx_var = 0.02, default_odom_wz_var = 0.25;
+  bool ekf_enabled = true;             // false bypasses EKF (raw /odom + /imu/data fallback)
   bool use_internal_ekf = true, heading_in_degrees = true, has_fixed_datum = false;
   double datum_lat_deg = 0.0, datum_lon_deg = 0.0, datum_alt_m = 0.0;
   Ekf2DConfig ekf_cfg{};
@@ -181,6 +197,7 @@ struct IntegratorConfig
            std::isfinite(zupt_exit_debounce_sec) && zupt_exit_debounce_sec >= 0.0 &&
            zupt_exit_vx_mps >= zupt_enter_vx_mps && zupt_exit_wz_rad_s >= zupt_enter_wz_rad_s &&
            gps_resync_rejects >= 1 && imu_resync_rejects >= 1 &&
+           std::isfinite(imu_yaw_decorr_scale) && imu_yaw_decorr_scale >= 1.0 &&
            (!has_fixed_datum || isValidLatLon(datum_lat_deg, datum_lon_deg)) && ekf_cfg.isValid();
   }
 };
@@ -203,6 +220,7 @@ struct ImuState
 {
   bool valid = false;
   double heading_rad = 0.0, heading_deg = 0.0, yaw_rate_rad_s = 0.0, accel_x = 0.0, accel_y = 0.0;
+  double roll_rad = 0.0, pitch_rad = 0.0, roll_deg = 0.0, pitch_deg = 0.0;
 };
 struct HeadingState {bool valid = false; double rad = 0.0, deg = 0.0;};
 struct EkfState
@@ -294,8 +312,10 @@ public:
     double qx, double qy, double qz, double qw, double yaw_rate_rad_s,
     double ax_mps2, double ay_mps2, int64_t stamp_ns, double cov_yaw = 0.0, double cov_gz = 0.0)
   {
-    double yaw = 0.0;
-    if (!quatToYaw(qx, qy, qz, qw, yaw) || !allFinite({yaw_rate_rad_s, ax_mps2, ay_mps2})) {
+    double roll = 0.0, pitch = 0.0, yaw = 0.0;
+    if (!quatToRpy(qx, qy, qz, qw, roll, pitch, yaw) ||
+      !allFinite({yaw_rate_rad_s, ax_mps2, ay_mps2}))
+    {
       imu_.invalidate(stamp_ns);
       return false;
     }
@@ -308,12 +328,14 @@ public:
     const double corrected_yaw = wrapPi(yaw - mag_yaw_bias_rad_);
     imu_.store(
       {true, corrected_yaw, radToDeg360(corrected_yaw), cleanZero(yaw_rate_rad_s),
-        cleanZero(ax_mps2), cleanZero(ay_mps2)}, true, stamp_ns);
-    if (cfg_.use_internal_ekf && advanceEkf(stamp_ns, imu_timeout_ns_)) {
-      updateBothScalar(Ekf2D::W, yaw_rate_rad_s, cov_gz, cfg_.default_imu_gz_var);
+        cleanZero(ax_mps2), cleanZero(ay_mps2), roll, pitch,
+        cleanZero(roll * kRad2Deg), cleanZero(pitch * kRad2Deg)}, true, stamp_ns);
+    if (cfg_.ekf_enabled && cfg_.use_internal_ekf && advanceEkf(stamp_ns, imu_timeout_ns_)) {
+      const bool gz_fused =
+        updateBothScalar(Ekf2D::W, yaw_rate_rad_s, cov_gz, cfg_.default_imu_gz_var);
       double r_yaw = 0.0;
       if (resolveVar(cov_yaw, cfg_.default_imu_yaw_var, r_yaw)) {
-        fuseYawWithGate(corrected_yaw, r_yaw);
+        fuseYawWithGate(corrected_yaw, r_yaw, gz_fused);
         ekf_active_ = true;
       }
     }
@@ -326,10 +348,10 @@ public:
     const double rad = wrapPi(cfg_.heading_in_degrees ? value * kDeg2Rad : value);
     const double deg = cfg_.heading_in_degrees ? normalizeDeg360(value) : radToDeg360(rad);
     heading_.store({true, rad, deg}, true, stamp_ns);
-    if (cfg_.use_internal_ekf && !imu_.isFresh(stamp_ns, imu_timeout_ns_) &&
+    if (cfg_.ekf_enabled && cfg_.use_internal_ekf && !imu_.isFresh(stamp_ns, imu_timeout_ns_) &&
       advanceEkf(stamp_ns, imu_timeout_ns_))
     {
-      fuseYawWithGate(rad, cfg_.default_imu_yaw_var);
+      fuseYawWithGate(rad, cfg_.default_imu_yaw_var, false);
       ekf_active_ = true;
     }
     return true;
@@ -365,7 +387,7 @@ public:
     odom_.store(
       {true, cleanZero(x), cleanZero(y), yaw, radToDeg360(yaw),
         cleanZero(vx_mps), cleanZero(wz_rad_s)}, true, stamp_ns);
-    if (cfg_.use_internal_ekf && advanceEkf(stamp_ns, odom_timeout_ns_)) {
+    if (cfg_.ekf_enabled && cfg_.use_internal_ekf && advanceEkf(stamp_ns, odom_timeout_ns_)) {
       updateBothScalar(Ekf2D::V, vx_mps, cov_vx, cfg_.default_odom_vx_var);
       updateBothScalar(Ekf2D::W, wz_rad_s, cov_wz, cfg_.default_odom_wz_var);
     }
@@ -381,17 +403,27 @@ public:
     const bool heading_fresh = heading_.applyIfFresh(now_ns, imu_timeout_ns_, out.direct_heading);
     const bool odom_fresh = odom_.applyIfFresh(now_ns, odom_timeout_ns_, out.odom);
 
-    const bool ekf_fresh = cfg_.use_internal_ekf ?
-      stepInternalEkf(now_ns, odom_fresh, imu_fresh, heading_fresh, out) :
-      stepExternalEkf(now_ns, out);
+    bool ekf_fresh = false;
+    if (!cfg_.ekf_enabled) {
+      stepBypassEkf(now_ns, out);
+    } else if (cfg_.use_internal_ekf) {
+      ekf_fresh = stepInternalEkf(now_ns, odom_fresh, imu_fresh, heading_fresh, out);
+    } else {
+      ekf_fresh = stepExternalEkf(now_ns, out);
+    }
     selectFusedHeading(out);
 
     const bool any_fresh =
       fix_fresh || hdop_fresh || imu_fresh || heading_fresh || ekf_fresh || odom_fresh;
     const bool heading_ok = out.imu.valid || out.direct_heading.valid;
     const bool gps_ok = out.gps.valid && (!cfg_.use_internal_ekf || out.gps.fused);
-    out.system_status = !any_fresh ? SystemHealth::NO_DATA :
-      (gps_ok && heading_ok && out.ekf.valid) ? SystemHealth::OK : SystemHealth::DEGRADED;
+    if (!cfg_.ekf_enabled) {
+      out.system_status = !any_fresh ? SystemHealth::NO_DATA :
+        (heading_ok && out.odom.valid) ? SystemHealth::OK : SystemHealth::DEGRADED;
+    } else {
+      out.system_status = !any_fresh ? SystemHealth::NO_DATA :
+        (gps_ok && heading_ok && out.ekf.valid) ? SystemHealth::OK : SystemHealth::DEGRADED;
+    }
     return out;
   }
 
@@ -488,12 +520,13 @@ private:
     return true;
   }
 
-  void updateBothScalar(size_t idx, double z, double measured_var, double fallback_var) noexcept
+  bool updateBothScalar(size_t idx, double z, double measured_var, double fallback_var) noexcept
   {
     double r = 0.0;
-    if (!resolveVar(measured_var, fallback_var, r)) {return;}
+    if (!resolveVar(measured_var, fallback_var, r)) {return false;}
     forBothEkfs([&](Ekf2D & e) {e.updateScalar(idx, z, r);});
     ekf_active_ = true;
+    return true;
   }
 
   static void selectFusedHeading(WorldState & out) noexcept
@@ -625,6 +658,35 @@ private:
     return ekf_fresh;
   }
 
+  void stepBypassEkf(int64_t now_ns, WorldState & out) noexcept
+  {
+    if (out.gps.valid && gps_pending_) {
+      gps_pending_ = false;
+      if (!datum_ready_) {
+        accumulateAutoDatum(
+          out.gps, gps_fix_.last_ns,
+          out.odom.valid ? out.odom.x : 0.0, out.odom.valid ? out.odom.y : 0.0);
+      }
+      if (datum_ready_) {
+        populateGpsEnu(out.gps);
+        out.gps_updated = true;
+      }
+    } else if (!datum_ready_ && datum_collecting_ &&
+      (now_ns - datum_collect_start_ns_) >= datum_avg_timeout_ns_)
+    {
+      if (lockDatumFromAccumulators(DatumStatus::LOCKED_FALLBACK) && out.gps.valid) {
+        populateGpsEnu(out.gps);
+        out.gps_updated = true;
+      }
+    } else if (out.gps.valid && datum_ready_) {
+      populateGpsEnu(out.gps);
+    }
+    out.gps.datum_ready = datum_ready_;
+    out.gps.datum_status = datum_status_;
+    out.gps.datum_samples = datum_ready_ ? datum_used_samples_ : datum_strict_.count;
+    out.gps.datum_target_samples = cfg_.datum_avg_samples;
+  }
+
   bool stepExternalEkf(int64_t now_ns, WorldState & out) noexcept
   {
     const bool ekf_fresh = ekf_.applyIfFresh(now_ns, ekf_timeout_ns_, out.ekf);
@@ -727,16 +789,28 @@ private:
     }
   }
 
-  void fuseYawWithGate(double yaw_rad, double r_yaw) noexcept
+  void fuseYawWithGate(double yaw_rad, double r_yaw, bool gz_fused) noexcept
   {
+    // First IMU yaw aligns both frames once so map->odom starts at identity.
     if (!imu_yaw_initialized_) {
       forBothEkfs([&](Ekf2D & e) {e.setYaw(yaw_rad, r_yaw);});
       imu_yaw_initialized_ = true;
       imu_yaw_rejects_ = 0;
       return;
     }
-    if (std::abs(wrapPi(yaw_rad - ekf_odom_.yaw())) <= cfg_.imu_yaw_gate_rad) {
-      forBothEkfs([&](Ekf2D & e) {e.updateScalar(Ekf2D::YAW, yaw_rad, r_yaw, true);});
+
+    // Prevent IMU double-counting in ekf_odom: ekf_odom integrates gyro_z + encoder wz only
+    // (preserving REP-105 continuity), while ekf_map fuses decorrelated absolute yaw.
+    const double r_map = gz_fused ? (r_yaw * cfg_.imu_yaw_decorr_scale) : r_yaw;
+    const auto applyYaw = [&](double r_eff) {
+        ekf_map_.updateScalar(Ekf2D::YAW, yaw_rad, r_eff, true);
+        if (cfg_.odom_fuse_abs_yaw) {
+          ekf_odom_.updateScalar(Ekf2D::YAW, yaw_rad, r_eff, true);
+        }
+      };
+
+    if (std::abs(wrapPi(yaw_rad - ekf_map_.yaw())) <= cfg_.imu_yaw_gate_rad) {
+      applyYaw(r_map);
       imu_yaw_rejects_ = 0;
       return;
     }
@@ -746,7 +820,7 @@ private:
     imu_yaw_rejects_ = clustered ? (imu_yaw_rejects_ + 1) : 1;
     last_rej_yaw_rad_ = yaw_rad;
     if (imu_yaw_rejects_ >= cfg_.imu_resync_rejects) {
-      forBothEkfs([&](Ekf2D & e) {e.updateScalar(Ekf2D::YAW, yaw_rad, r_yaw, true);});
+      applyYaw(r_map);
     }
   }
 

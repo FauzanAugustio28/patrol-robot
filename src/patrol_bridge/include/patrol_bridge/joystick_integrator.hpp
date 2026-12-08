@@ -133,7 +133,8 @@ public:
     resetInputLevels();
     if (was_connected) {
       disconnect_hold_until_ns_ = now_ns + disconnect_hold_ns_;
-      last_joy_active_ns_ = now_ns;
+      // Block any /cmd_vel received prior to or during the disconnect holdout window.
+      last_joy_active_ns_ = std::max(last_joy_active_ns_, disconnect_hold_until_ns_);
       pending_req_manual_ = true;
     }
   }
@@ -221,6 +222,7 @@ public:
 
     // Priority 1: Latched or active E-STOP overrides everything.
     if (out.estop_active) {
+      last_joy_active_ns_ = std::max(last_joy_active_ns_, now_ns);
       out.source = CommandSource::ESTOP;
       return out;
     }

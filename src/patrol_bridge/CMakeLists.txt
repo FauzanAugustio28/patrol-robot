@@ -28,7 +28,7 @@ endforeach()
 ament_target_dependencies(patrol_bridge_node
   rclcpp geometry_msgs sensor_msgs nav_msgs std_msgs std_srvs tf2_ros)
 ament_target_dependencies(patrol_integrator_node
-  rclcpp geometry_msgs sensor_msgs nav_msgs std_msgs tf2_ros)
+  rclcpp geometry_msgs sensor_msgs nav_msgs std_msgs std_srvs tf2_ros)
 ament_target_dependencies(patrol_gps_driver_node
   rclcpp sensor_msgs std_msgs)
 

@@ -182,4 +182,38 @@ TEST(JoystickIntegratorTest, InitEventsDoNotTriggerGhostModeSwitches)
   EXPECT_FALSE(out.req_manual);
 }
 
+TEST(JoystickIntegratorTest, DisconnectHoldAndEstopBlockPreExistingStaleCmdVel)
+{
+  JoystickConfig cfg;
+  cfg.max_linear_mps = 1.0;
+  cfg.disconnect_hold_sec = 1.0;
+  cfg.ros_cmd_timeout_sec = 0.5;
+  JoystickArbiter arb(cfg);
+
+  // 1) /cmd_vel received DURING disconnect hold must NOT leak when hold expires.
+  arb.onConnected(1 * kSec);
+  arb.onDisconnected(1 * kSec + 100 * kMs);  // hold until 2.1 s
+  arb.onRosCmdVel(0.7, 0.0, 1 * kSec + 900 * kMs);  // during hold (within 0.5 s of 2.15 s)
+  auto out = arb.step(2 * kSec + 150 * kMs);  // after hold expires
+  EXPECT_EQ(out.source, CommandSource::NONE);
+  EXPECT_DOUBLE_EQ(out.linear_mps, 0.0);
+
+  // Fresh /cmd_vel strictly after hold expiry is accepted.
+  arb.onRosCmdVel(0.5, 0.0, 2 * kSec + 200 * kMs);
+  out = arb.step(2 * kSec + 220 * kMs);
+  EXPECT_EQ(out.source, CommandSource::ROS_CMD_VEL);
+  EXPECT_DOUBLE_EQ(out.linear_mps, 0.5);
+
+  // 2) /cmd_vel received BEFORE E-STOP clear must NOT jolt robot on clearEstop().
+  arb.setExternalEstop(true);
+  arb.onRosCmdVel(0.8, 0.0, 2 * kSec + 300 * kMs);
+  out = arb.step(2 * kSec + 320 * kMs);
+  EXPECT_EQ(out.source, CommandSource::ESTOP);
+  arb.setExternalEstop(false);
+  ASSERT_TRUE(arb.clearEstop());
+  out = arb.step(2 * kSec + 340 * kMs);
+  EXPECT_EQ(out.source, CommandSource::NONE);
+  EXPECT_DOUBLE_EQ(out.linear_mps, 0.0);
+}
+
 }  // namespace

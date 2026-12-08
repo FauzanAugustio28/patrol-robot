@@ -277,4 +277,113 @@ TEST(TelemetryProtocolTest, LowLevelIntegratorTracksFaultsCooldownsAndSeqWrap)
   EXPECT_EQ(last.seq, 0U);
 }
 
+TEST(TelemetryProtocolTest, LowLevelStatusJsonRoundTripAndHardwareFaultBits)
+{
+  patrol_bridge::LowLevelMcuStatus in{};
+  in.seq = 77U;
+  in.tick_ms = 123456U;
+  in.mode = patrol_bridge::proto::kModeAuto;
+  in.flags = patrol_bridge::proto::kFlagImpact | patrol_bridge::proto::kFlagTilt;
+  in.pwm_l = -1450;
+  in.pwm_r = 1320;
+  in.rpm_l = 12.5;
+  in.rpm_r = 0.0;
+  in.vx_mps = -0.325;
+  in.estop_hw = true;
+  in.watchdog_tripped = true;
+
+  std::string json;
+  patrol_bridge::formatLowLevelStatusJson(in, json);
+
+  patrol_bridge::LowLevelMcuStatus out{};
+  ASSERT_TRUE(patrol_bridge::parseLowLevelStatusJson(json, out));
+  EXPECT_EQ(out.seq, in.seq);
+  EXPECT_EQ(out.tick_ms, in.tick_ms);
+  EXPECT_EQ(out.mode, in.mode);
+  EXPECT_EQ(out.flags, in.flags);
+  EXPECT_EQ(out.pwm_l, in.pwm_l);
+  EXPECT_EQ(out.pwm_r, in.pwm_r);
+  EXPECT_NEAR(out.rpm_l, in.rpm_l, 0.01);
+  EXPECT_NEAR(out.rpm_r, in.rpm_r, 0.01);
+  EXPECT_NEAR(out.vx_mps, in.vx_mps, 1e-3);
+  EXPECT_EQ(out.estop_hw, in.estop_hw);
+  EXPECT_EQ(out.watchdog_tripped, in.watchdog_tripped);
+
+  const uint16_t hw_bits = patrol_bridge::computeHardwareFaultBits(out);
+  EXPECT_NE(hw_bits & patrol_bridge::kStatusEstop, 0U);
+  EXPECT_NE(hw_bits & patrol_bridge::kStatusBumper, 0U);
+  EXPECT_NE(hw_bits & patrol_bridge::kStatusImuFault, 0U);
+  EXPECT_NE(hw_bits & patrol_bridge::kStatusMotorFault, 0U);
+
+  // Malformed payload without required keys must be rejected.
+  EXPECT_FALSE(patrol_bridge::parseLowLevelStatusJson("{\"seq\":1}", out));
+}
+
+TEST(TelemetryProtocolTest, ModularPerceptionAndDecoupledMcuStatusPath)
+{
+  patrol_bridge::PerceptionConfig pcfg;
+  pcfg.cam_timeout_sec = 2.0;
+  pcfg.person_cooldown_sec = 5.0;
+  ASSERT_TRUE(pcfg.isValid());
+  patrol_bridge::PerceptionSubIntegrator perc(pcfg);
+
+  LowLevelConfig cfg;
+  cfg.robot_id = 4U;
+  cfg.geofence_radius_m = 30.0;
+  ASSERT_TRUE(cfg.isValid());
+  LowLevelIntegrator ll(cfg);
+
+  // Camera healthy with 2 persons detected -> PERSON_ALARM=1, CAM_FAULT=0, cnt_person=1.
+  perc.onDetectionsJson(
+    "{\"counts\":{\"person\":2},\"detections\":[{\"label\":\"person\"}]}", 1 * kSec);
+  auto ps = perc.evaluate(1 * kSec);
+  EXPECT_TRUE(ps.cam_fresh);
+  EXPECT_FALSE(ps.cam_fault);
+  EXPECT_TRUE(ps.person_alarm);
+  EXPECT_EQ(ps.persons_now, 2U);
+  EXPECT_EQ(ps.cnt_person, 1U);
+
+  patrol_bridge::LowLevelMcuStatus mcu{};
+  mcu.mode = patrol_bridge::proto::kModeAuto;
+  mcu.flags = patrol_bridge::proto::kFlagImuOk | patrol_bridge::proto::kFlagLinkUp;
+  mcu.vx_mps = 0.5;
+  ll.onMcuStatus(mcu, 1 * kSec);
+  ll.onMotionState(0.75, -12.0, 270.25, -3.5, 4.2, true);
+  ll.onPerceptionState(ps);
+  ll.setRefLatLon(-6.200000, 106.800000);
+  ll.onGpsFix(-6.199500, 106.800000, 1, 1.8, 1 * kSec);
+  ll.onGpsSatellites(10, 1 * kSec);
+  ll.onBatteryVoltage(22.4, 1 * kSec);
+
+  const auto p = ll.buildTelemetry(1 * kSec);
+  EXPECT_EQ(p.fsm_state, static_cast<uint8_t>(FsmState::AUTO));
+  EXPECT_EQ(p.vx, 75);
+  EXPECT_EQ(p.yaw_rate, -12);
+  EXPECT_EQ(p.heading, 27025U);
+  EXPECT_EQ(p.pitch, -350);
+  EXPECT_EQ(p.roll, 420);
+  EXPECT_EQ(p.persons_now, 2U);
+  EXPECT_EQ(p.cnt_person, 1U);
+  EXPECT_EQ(p.dlat, 500);
+  EXPECT_NE(p.status_bits & patrol_bridge::kStatusGeofence, 0U);
+  EXPECT_NE(p.status_bits & patrol_bridge::kStatusPersonAlarm, 0U);
+  EXPECT_EQ(p.status_bits & patrol_bridge::kStatusCamFault, 0U);
+  EXPECT_EQ(p.status_bits & patrol_bridge::kStatusImuFault, 0U);
+
+  // After camera timeout (> 2.0 s) -> CAM_FAULT=1, PERSON_ALARM=0, persons_now=0.
+  ps = perc.evaluate(4 * kSec);
+  EXPECT_FALSE(ps.cam_fresh);
+  EXPECT_TRUE(ps.cam_fault);
+  EXPECT_FALSE(ps.person_alarm);
+  EXPECT_EQ(ps.persons_now, 0U);
+
+  // Reset counters clears bumper, stall, and person counters cleanly.
+  perc.resetCounter();
+  ll.resetCounters();
+  ll.onPerceptionState(perc.evaluate(4 * kSec));
+  const auto p_reset = ll.buildTelemetry(4 * kSec);
+  EXPECT_EQ(p_reset.cnt_person, 0U);
+  EXPECT_NE(p_reset.status_bits & patrol_bridge::kStatusCamFault, 0U);
+}
+
 }  // namespace

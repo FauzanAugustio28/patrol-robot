@@ -1,18 +1,19 @@
 // Copyright 2026 Patrol Robot Workspace
-// STM32F407 + W5500 UDP <-> ROS 2 bridge with integrated Linux joystick & compact telemetry.
+// Pure STM32F407 + W5500 Hardware I/O & Optional GCS UDP Transport Bridge (C++17).
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "geometry_msgs/msg/quaternion.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
@@ -20,12 +21,10 @@
 #include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/imu.hpp"
-#include "sensor_msgs/msg/nav_sat_fix.hpp"
-#include "sensor_msgs/msg/nav_sat_status.hpp"
-#include "std_msgs/msg/float32.hpp"
+#include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/float32_multi_array.hpp"
-#include "std_msgs/msg/int32.hpp"
 #include "std_msgs/msg/string.hpp"
+#include "std_msgs/msg/u_int16.hpp"
 #include "std_msgs/msg/u_int8.hpp"
 #include "std_msgs/msg/u_int8_multi_array.hpp"
 #include "std_srvs/srv/trigger.hpp"
@@ -37,9 +36,8 @@
 #include "tf2_ros/transform_broadcaster.h"
 #endif
 
-#include "patrol_bridge/joystick_integrator.hpp"
+#include "patrol_bridge/low_level_status.hpp"
 #include "patrol_bridge/protocol.hpp"
-#include "patrol_bridge/telemetry_protocol.hpp"
 #include "patrol_bridge/udp.hpp"
 
 using namespace std::chrono_literals;
@@ -50,15 +48,18 @@ namespace
 namespace proto = patrol_bridge::proto;
 
 constexpr double kPi = 3.14159265358979323846, kDeg2Rad = kPi / 180.0;
-constexpr auto kLoopPeriod = 20ms;  // 50 Hz: feeds STM32 500ms failsafe & drains 20 Hz telemetry
+constexpr auto kLoopPeriod = 20ms;  // 50 Hz: feeds STM32 500 ms failsafe & drains 20 Hz telemetry
 constexpr auto kPulseHold = 300ms;  // firmware edge-detects R1/R2 and diag frames
 
 constexpr size_t kUdpRxBufBytes = 128;
-constexpr int kMaxTelemDrain = 32, kCmdLogMs = 500, kTelemLogMs = 1000, kWarnMs = 2000;
+constexpr size_t kCommRxBufBytes = 256;
+constexpr int kMaxTelemDrain = 32, kMaxCommDrain = 16;
+constexpr int kCmdLogMs = 500, kTelemLogMs = 1000, kWarnMs = 2000;
 constexpr int32_t kMaxTickGapMs = 5000;
 constexpr double kCmdScale = 1000.0, kCdegToDeg = 0.01, kDps10ToDps = 0.1;
 constexpr double kCmps2ToMps2 = 0.01, kMsToSec = 0.001;
 constexpr double kMinSpeedGuardMps = 5.0, kSpeedGuardMult = 5.0;
+constexpr uint16_t kDefaultGcsTelemPort = 5010U, kDefaultGcsCmdPort = 5011U;
 
 // Unmeasured sensor axes receive high variance so downstream EKFs ignore them.
 constexpr double kUnmeasuredVar = 1e6;
@@ -101,48 +102,16 @@ void setDiagCov6(std::array<double, 36> & cov, double c0, double c1, double c5) 
   cov[14] = cov[21] = cov[28] = kUnmeasuredVar;
 }
 
-void formatTelemetryJson(
-  const patrol_bridge::TelemetryPayload & p,
-  patrol_bridge::CommandSource cmd_src,
-  std::string & out)
+std::string_view trimUpperAscii(std::string_view in, char * buf, size_t cap) noexcept
 {
-  char buf[768];
-  const int n = std::snprintf(
-    buf, sizeof(buf),
-    "{\"ver\":%u,\"robot_id\":%u,\"seq\":%u,"
-    "\"fsm_state\":\"%s\",\"fsm_reason\":\"%s\","
-    "\"status_bits\":%u,\"cmd_source\":\"%s\","
-    "\"cnt_bumper\":%u,\"cnt_stall\":%u,\"cnt_person\":%u,\"persons_now\":%u,"
-    "\"dlat\":%d,\"dlon\":%d,\"hacc_cm\":%u,\"fix_type\":%u,\"sats\":%u,"
-    "\"vx_cms\":%d,\"yaw_rate_dps\":%d,\"heading_cdeg\":%u,"
-    "\"pitch_cdeg\":%d,\"roll_cdeg\":%d,\"batt_v\":%.1f}",
-    static_cast<unsigned>(patrol_bridge::unpackVersion(p.ver_id)),
-    static_cast<unsigned>(patrol_bridge::unpackRobotId(p.ver_id)),
-    static_cast<unsigned>(p.seq),
-    patrol_bridge::fsmStateName(static_cast<patrol_bridge::FsmState>(p.fsm_state)),
-    patrol_bridge::fsmReasonName(static_cast<patrol_bridge::FsmReason>(p.fsm_reason)),
-    static_cast<unsigned>(p.status_bits),
-    patrol_bridge::commandSourceName(cmd_src),
-    static_cast<unsigned>(p.cnt_bumper),
-    static_cast<unsigned>(p.cnt_stall),
-    static_cast<unsigned>(p.cnt_person),
-    static_cast<unsigned>(p.persons_now),
-    static_cast<int>(p.dlat),
-    static_cast<int>(p.dlon),
-    static_cast<unsigned>(p.hacc),
-    static_cast<unsigned>(patrol_bridge::unpackFixType(p.sat_fix)),
-    static_cast<unsigned>(patrol_bridge::unpackNumSats(p.sat_fix)),
-    static_cast<int>(p.vx),
-    static_cast<int>(p.yaw_rate),
-    static_cast<unsigned>(p.heading),
-    static_cast<int>(p.pitch),
-    static_cast<int>(p.roll),
-    patrol_bridge::decodeBattery0v2(p.batt_0v2));
-  if (n > 0) {
-    out.assign(buf, static_cast<size_t>(std::min<int>(n, sizeof(buf) - 1)));
-  } else {
-    out = "{}";
+  size_t a = 0U, b = in.size();
+  while (a < b && std::isspace(static_cast<unsigned char>(in[a])) != 0) {++a;}
+  while (b > a && std::isspace(static_cast<unsigned char>(in[b - 1U])) != 0) {--b;}
+  const size_t len = std::min(b - a, cap);
+  for (size_t i = 0; i < len; ++i) {
+    buf[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(in[a + i])));
   }
+  return std::string_view(buf, len);
 }
 
 }  // namespace
@@ -156,11 +125,17 @@ public:
     const auto require = [this](bool ok, const char * msg) {
         if (!ok) {RCLCPP_FATAL(get_logger(), "%s", msg); throw std::invalid_argument(msg);}
       };
+    const auto nonEmpty = [&](const char * name, const char * def) {
+        auto val = declare_parameter<std::string>(name, def);
+        require(!val.empty(), "Parameter topik/string bridge tidak boleh kosong");
+        return val;
+      };
     const auto param = [this](const char * name, auto & dst) {
         using T = std::decay_t<decltype(dst)>;
         dst = declare_parameter<T>(name, dst);
       };
 
+    // STM32F4 low-level hardware I/O & kinematics parameters.
     stm_ip_ = declare_parameter<std::string>("stm_ip", proto::kDefaultStmIp);
     int telem_port = proto::kDefaultTelemPort;
     param("cmd_port", cmd_port_);
@@ -174,52 +149,22 @@ public:
     param("publish_tf", publish_tf_);
     param("imu_yaw_offset_deg", imu_yaw_offset_deg_);
 
-    // Integrated direct Linux joystick + safety arbiter parameters.
-    patrol_bridge::JoystickConfig joy_cfg;
-    joy_cfg.enabled = declare_parameter<bool>("joystick_enabled", true);
-    joy_cfg.dev = declare_parameter<std::string>("manual_dev", "auto");
-    joy_cfg.axis_x = declare_parameter<int>("manual_x", 0);
-    joy_cfg.axis_y = declare_parameter<int>("manual_y", 1);
-    joy_cfg.btn_deadman = declare_parameter<int>("btn_deadman", 4);
-    joy_cfg.btn_manual = declare_parameter<int>("btn_manual", 5);
-    joy_cfg.btn_turbo = declare_parameter<int>("btn_turbo", 6);
-    joy_cfg.btn_auto = declare_parameter<int>("btn_auto", 7);
-    joy_cfg.btn_slow = declare_parameter<int>("btn_slow", 0);
-    joy_cfg.btn_estop = declare_parameter<int>("btn_estop", 2);
-    joy_cfg.btn_estop_reset = declare_parameter<int>("btn_estop_reset", 9);
-    joy_cfg.require_deadman = declare_parameter<bool>("require_deadman", true);
-    joy_cfg.deadzone = static_cast<float>(declare_parameter<double>("deadzone", 0.12));
-    joy_cfg.invert_x = declare_parameter<bool>("invert_x", true);
-    joy_cfg.invert_y = declare_parameter<bool>("invert_y", true);
-    joy_cfg.normal_scale = static_cast<float>(declare_parameter<double>("joy_normal_scale", 0.70));
-    joy_cfg.slow_scale = static_cast<float>(declare_parameter<double>("joy_slow_scale", 0.35));
-    joy_cfg.turbo_scale = static_cast<float>(declare_parameter<double>("joy_turbo_scale", 1.00));
-    joy_cfg.ros_cmd_timeout_sec = cmd_timeout_sec_;
-    joy_cfg.disconnect_hold_sec = declare_parameter<double>("joy_disconnect_hold_sec", 1.0);
-    joy_cfg.joy_idle_timeout_sec = declare_parameter<double>("joy_idle_timeout_sec", 0.0);
+    // Low-level & communication topic contracts (configurable without recompilation).
+    const auto cmd_vel_topic = nonEmpty("cmd_vel_topic", "/low_level/cmd_vel");
+    const auto estop_topic = nonEmpty("estop_topic", "/low_level/estop");
+    const auto ll_cmd_topic = nonEmpty("low_level_cmd_topic", "/low_level/cmd");
+    const auto ll_status_topic = nonEmpty("low_level_status_topic", "/low_level/status");
+    const auto ll_fault_topic = nonEmpty("low_level_fault_bits_topic", "/low_level/fault_bits");
+    const auto comm_telem_topic = nonEmpty("comm_telemetry_topic", "/comm/telemetry_raw");
+    const auto comm_cmd_topic = nonEmpty("comm_cmd_topic", "/comm/cmd");
 
-    // Compact low-level telemetry aggregator parameters.
-    patrol_bridge::LowLevelConfig ll_cfg;
-    const int robot_id_param = declare_parameter<int>("robot_id", 1);
-    const double telemetry_hz = declare_parameter<double>("telemetry_hz", 10.0);
-    param("mcu_timeout_sec", ll_cfg.mcu_timeout_sec);
-    param("gps_timeout_sec", ll_cfg.gps_timeout_sec);
-    param("cam_timeout_sec", ll_cfg.cam_timeout_sec);
-    param("person_cooldown_sec", ll_cfg.person_cooldown_sec);
-    param("batt_low_v", ll_cfg.batt_low_v);
-    param("batt_critical_v", ll_cfg.batt_critical_v);
-    param("geofence_radius_m", ll_cfg.geofence_radius_m);
-    const double nan = std::numeric_limits<double>::quiet_NaN();
-    const double ref_lat = declare_parameter<double>("ref_lat", nan);
-    const double ref_lon = declare_parameter<double>("ref_lon", nan);
-    require(
-      std::isfinite(ref_lat) == std::isfinite(ref_lon),
-      "Parameter ref_lat dan ref_lon harus diisi bersamaan");
-    if (std::isfinite(ref_lat)) {
-      ll_cfg.has_ref_latlon = true;
-      ll_cfg.ref_lat_deg = ref_lat;
-      ll_cfg.ref_lon_deg = ref_lon;
-    }
+    // Optional external GCS UDP communication transport parameters.
+    param("comm_enabled", comm_enabled_);
+    gcs_ip_ = declare_parameter<std::string>("gcs_ip", "");
+    int gcs_telem_port = kDefaultGcsTelemPort;
+    int gcs_cmd_port = kDefaultGcsCmdPort;
+    param("gcs_telem_port", gcs_telem_port);
+    param("gcs_cmd_port", gcs_cmd_port);
 
     require(
       isPositive(wheel_radius_m_) && isPositive(track_width_m_) && isPositive(counts_per_rev_) &&
@@ -227,26 +172,11 @@ public:
       "Parameter kinematika/timeout/offset IMU tidak valid");
     require(
       cmd_port_ >= 1 && cmd_port_ <= 65535 && telem_port >= 1 && telem_port <= 65535,
-      "Port UDP harus 1..65535");
-    require(
-      robot_id_param >= 0 && robot_id_param <= 15 &&
-      std::isfinite(telemetry_hz) && telemetry_hz >= 1.0 && telemetry_hz <= 50.0,
-      "Parameter robot_id (0..15) atau telemetry_hz (1..50) tidak valid");
-    ll_cfg.robot_id = static_cast<uint8_t>(robot_id_param);
+      "Port UDP STM32 harus 1..65535");
 
     v_max_mps_ = rpm_target_ * 2.0 * kPi * wheel_radius_m_ / 60.0;
-    joy_cfg.max_linear_mps = v_max_mps_;
-    joy_cfg.max_angular_rad_s = 2.0 * v_max_mps_ / track_width_m_;
-    require(joy_cfg.isValid(), "Parameter konfigurasi joystick/arbiter tidak valid");
-    require(ll_cfg.isValid(), "Parameter konfigurasi low-level telemetry tidak valid");
-
-    joy_enabled_ = joy_cfg.enabled;
-    joy_dev_cfg_ = joy_cfg.dev;
-    joy_ = std::make_unique<patrol_bridge::JoystickIntegrator>(joy_cfg);
-    low_level_ = patrol_bridge::LowLevelIntegrator(ll_cfg);
-    telemetry_period_ns_ = static_cast<int64_t>(1e9 / telemetry_hz);
-    telem_raw_msg_.data.resize(patrol_bridge::kTelemetryFrameBytes, 0U);
-    telem_json_msg_.data.reserve(768);
+    cmd_timeout_dur_ = std::chrono::duration_cast<SteadyClock::duration>(
+      std::chrono::duration<double>(cmd_timeout_sec_));
 
     require(
       patrol_bridge::UdpSocket::resolveIpv4(
@@ -254,17 +184,43 @@ public:
       "IP STM32 tidak valid");
     if (!sock_.open(static_cast<uint16_t>(telem_port))) {
       RCLCPP_FATAL(get_logger(), "Gagal membuka UDP port %d (port sedang dipakai?)", telem_port);
-      throw std::runtime_error("udp open failed");
+      throw std::runtime_error("stm32 udp open failed");
     }
 
+    if (comm_enabled_) {
+      require(
+        gcs_telem_port >= 1 && gcs_telem_port <= 65535 &&
+        gcs_cmd_port >= 1 && gcs_cmd_port <= 65535 &&
+        gcs_cmd_port != telem_port,
+        "Port UDP GCS tidak valid atau bentrok dengan telem_port STM32");
+      if (!gcs_ip_.empty()) {
+        require(
+          patrol_bridge::UdpSocket::resolveIpv4(
+            gcs_ip_.c_str(), static_cast<uint16_t>(gcs_telem_port), gcs_addr_),
+          "IP GCS tidak valid");
+        has_gcs_addr_ = true;
+      }
+      if (!comm_sock_.open(static_cast<uint16_t>(gcs_cmd_port))) {
+        RCLCPP_FATAL(
+          get_logger(), "Gagal membuka UDP comm port %d (port sedang dipakai?)", gcs_cmd_port);
+        throw std::runtime_error("comm udp open failed");
+      }
+    }
+
+    ll_status_msg_.data.reserve(512);
+    comm_cmd_msg_.data.reserve(kCommRxBufBytes);
+
+    // Hardware & low-level publishers.
     imu_pub_ = create_publisher<sensor_msgs::msg::Imu>("imu/data", 20);
     odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("odom", 20);
+    ll_status_pub_ = create_publisher<std_msgs::msg::String>(ll_status_topic, 20);
+    ll_fault_pub_ = create_publisher<std_msgs::msg::UInt16>(ll_fault_topic, 20);
     rpm_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>("wheel_rpm", 20);
     cur_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>("patrol/current", 20);
     flags_pub_ = create_publisher<std_msgs::msg::UInt8>("patrol/flags", 20);
     mode_pub_ = create_publisher<std_msgs::msg::UInt8>("patrol/mode", 20);
-    telem_raw_pub_ = create_publisher<std_msgs::msg::UInt8MultiArray>("patrol/telemetry_raw", 10);
-    telem_json_pub_ = create_publisher<std_msgs::msg::String>("patrol/telemetry_json", 10);
+    comm_cmd_pub_ = create_publisher<std_msgs::msg::String>(comm_cmd_topic, 10);
+
     static_tf_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(this);
     geometry_msgs::msg::TransformStamped imu_tf;
     imu_tf.header.stamp = this->now();
@@ -274,73 +230,85 @@ public:
     static_tf_->sendTransform(imu_tf);
     if (publish_tf_) {tf_ = std::make_unique<tf2_ros::TransformBroadcaster>(this);}
 
+    // Low-level control & safety subscriptions.
     cmd_sub_ = create_subscription<geometry_msgs::msg::Twist>(
-      "cmd_vel", 10, [this](geometry_msgs::msg::Twist::ConstSharedPtr m) {
+      cmd_vel_topic, 10, [this, cmd_vel_topic](geometry_msgs::msg::Twist::ConstSharedPtr m) {
         if (!std::isfinite(m->linear.x) || !std::isfinite(m->angular.z)) {return;}
-        joy_->onRosCmdVel(m->linear.x, m->angular.z, steadyNowNs());
-        RCLCPP_INFO_THROTTLE(
-          get_logger(), *get_clock(), kCmdLogMs,
-          "[SUB /cmd_vel] lin=%.2f m/s, ang=%.2f rad/s", m->linear.x, m->angular.z);
+        last_cmd_lin_ = m->linear.x;
+        last_cmd_ang_ = m->angular.z;
+        last_cmd_tp_ = SteadyClock::now();
+        have_cmd_ = true;
+        if (watchdog_tripped_) {
+          watchdog_tripped_ = false;
+          RCLCPP_INFO(
+            get_logger(), "[WATCHDOG] Perintah gerak pada %s pulih", cmd_vel_topic.c_str());
+        }
+        if (std::abs(m->linear.x) > 1e-4 || std::abs(m->angular.z) > 1e-4) {
+          RCLCPP_INFO_THROTTLE(
+            get_logger(), *get_clock(), kCmdLogMs,
+            "[SUB %s] lin=%.2f m/s, ang=%.2f rad/s",
+            cmd_vel_topic.c_str(), m->linear.x, m->angular.z);
+        }
+      });
+
+    estop_sub_ = create_subscription<std_msgs::msg::Bool>(
+      estop_topic, 10, [this](std_msgs::msg::Bool::ConstSharedPtr m) {
+        const bool active = m->data;
+        if (active != estop_hw_) {
+          estop_hw_ = active;
+          if (estop_hw_) {
+            manual_until_ = SteadyClock::now() + kPulseHold;
+            auto_until_ = SteadyClock::time_point{};
+            have_diag_ = false;
+            diag_ = 0U;
+            RCLCPP_ERROR(
+              get_logger(), "[BRIDGE SAFETY] E-STOP aktif -> motor dikunci 0 & BTN_MANUAL");
+          } else {
+            RCLCPP_INFO(get_logger(), "[BRIDGE SAFETY] E-STOP dibersihkan");
+          }
+        }
+      });
+
+    ll_cmd_sub_ = create_subscription<std_msgs::msg::String>(
+      ll_cmd_topic, 10, [this](std_msgs::msg::String::ConstSharedPtr m) {
+        handleLowLevelCmd(m->data);
       });
 
     diag_sub_ = create_subscription<std_msgs::msg::UInt8>(
       "patrol/diag", 10, [this](std_msgs::msg::UInt8::ConstSharedPtr m) {
-        diag_ = m->data; last_diag_ = SteadyClock::now(); have_diag_ = true;
+        if (estop_hw_) {return;}
+        diag_ = m->data;
+        last_diag_ = SteadyClock::now();
+        have_diag_ = (diag_ > 0U);
       });
 
-    gps_fix_sub_ = create_subscription<sensor_msgs::msg::NavSatFix>(
-      "/gps/fix", 10, [this](sensor_msgs::msg::NavSatFix::ConstSharedPtr m) {
-        int fix_type = 0;
-        if (m->status.status >= sensor_msgs::msg::NavSatStatus::STATUS_GBAS_FIX) {
-          fix_type = 3;
-        } else if (m->status.status >= sensor_msgs::msg::NavSatStatus::STATUS_SBAS_FIX) {
-          fix_type = 2;
-        } else if (m->status.status >= sensor_msgs::msg::NavSatStatus::STATUS_FIX) {
-          fix_type = 1;
+    // Communication transport subscription: forward compact binary telemetry to GCS UDP.
+    comm_telem_sub_ = create_subscription<std_msgs::msg::UInt8MultiArray>(
+      comm_telem_topic, 10, [this](std_msgs::msg::UInt8MultiArray::ConstSharedPtr m) {
+        if (!comm_enabled_ || !has_gcs_addr_ || m->data.empty()) {return;}
+        const bool ok = comm_sock_.sendTo(gcs_addr_, m->data.data(), m->data.size());
+        if (!ok && comm_tx_ok_) {
+          RCLCPP_WARN(
+            get_logger(), "Gagal mengirim frame telemetri UDP ke GCS %s", gcs_ip_.c_str());
+        } else if (ok && !comm_tx_ok_) {
+          RCLCPP_INFO(get_logger(), "Pengiriman telemetri UDP ke GCS %s pulih", gcs_ip_.c_str());
         }
-        double hacc_m = -1.0;
-        if (m->position_covariance_type != sensor_msgs::msg::NavSatFix::COVARIANCE_TYPE_UNKNOWN &&
-        std::isfinite(m->position_covariance[0]) && std::isfinite(m->position_covariance[4]) &&
-        m->position_covariance[0] > 0.0 && m->position_covariance[4] > 0.0)
-        {
-          hacc_m = std::sqrt(0.5 * (m->position_covariance[0] + m->position_covariance[4]));
-        }
-        low_level_.onGpsFix(m->latitude, m->longitude, fix_type, hacc_m, steadyNowNs());
+        comm_tx_ok_ = ok;
       });
 
-    gps_hdop_sub_ = create_subscription<std_msgs::msg::Float32>(
-      "/gps/hdop", 10, [this](std_msgs::msg::Float32::ConstSharedPtr m) {
-        low_level_.onGpsHdop(static_cast<double>(m->data), steadyNowNs());
-      });
-
-    gps_sat_sub_ = create_subscription<std_msgs::msg::Int32>(
-      "/gps/satellites", 10, [this](std_msgs::msg::Int32::ConstSharedPtr m) {
-        low_level_.onGpsSatellites(m->data, steadyNowNs());
-      });
-
-    perception_sub_ = create_subscription<std_msgs::msg::String>(
-      "/perception/detections_json", 10, [this](std_msgs::msg::String::ConstSharedPtr m) {
-        const int persons = patrol_bridge::extractPersonCountJson(m->data);
-        low_level_.onPerceptionPersons(persons, steadyNowNs());
-      });
-
-    batt_sub_ = create_subscription<std_msgs::msg::Float32>(
-      "patrol/battery_voltage", 10, [this](std_msgs::msg::Float32::ConstSharedPtr m) {
-        low_level_.onBatteryVoltage(static_cast<double>(m->data), steadyNowNs());
-      });
-
+    // Direct hardware mode services (available in both integrator and direct modes).
     auto_srv_ = create_service<std_srvs::srv::Trigger>(
       "patrol/set_auto", [this](
         const std_srvs::srv::Trigger::Request::SharedPtr,
         std_srvs::srv::Trigger::Response::SharedPtr res) {
-        if (joy_->isEstopActive()) {
+        if (estop_hw_) {
           res->success = false;
-          res->message = "Ditolak: E-STOP aktif (panggil patrol/clear_estop terlebih dahulu)";
+          res->message = "Ditolak: E-STOP aktif (bersihkan E-STOP terlebih dahulu)";
           return;
         }
         auto_until_ = SteadyClock::now() + kPulseHold;
         res->success = true;
-        res->message = "BTN_AUTO dikirim; cek patrol/mode (AUTO butuh IMU OK & tidak miring)";
+        res->message = "BTN_AUTO dikirim; cek /low_level/status (AUTO butuh IMU OK & tidak miring)";
       });
 
     manual_srv_ = create_service<std_srvs::srv::Trigger>(
@@ -352,91 +320,64 @@ public:
         res->message = "BTN_MANUAL dikirim";
       });
 
-    estop_srv_ = create_service<std_srvs::srv::Trigger>(
-      "patrol/set_estop", [this](
-        const std_srvs::srv::Trigger::Request::SharedPtr,
-        std_srvs::srv::Trigger::Response::SharedPtr res) {
-        joy_->setExternalEstop(true);
-        manual_until_ = SteadyClock::now() + kPulseHold;
-        res->success = true;
-        res->message = "E-STOP diaktifkan; kecepatan dikunci 0 dan mode MANUAL dikirim";
-      });
-
-    clear_estop_srv_ = create_service<std_srvs::srv::Trigger>(
-      "patrol/clear_estop", [this](
-        const std_srvs::srv::Trigger::Request::SharedPtr,
-        std_srvs::srv::Trigger::Response::SharedPtr res) {
-        joy_->setExternalEstop(false);
-        res->success = joy_->clearEstop();
-        res->message = res->success ?
-        "E-STOP dibersihkan" :
-        "Gagal membersihkan E-STOP (pastikan tombol E-STOP dilepas & stik di posisi tengah)";
-      });
-
     loop_timer_ = create_wall_timer(kLoopPeriod, [this]() {onLoopTick();});
     RCLCPP_INFO(
       get_logger(),
-      "Patrol Bridge aktif -> STM32 %s:%d | telem UDP %d (50 Hz) | Joy=%s (%s, deadman=%s) | Telem=%.1f Hz",
-      stm_ip_.c_str(), cmd_port_, telem_port,
-      joy_cfg.enabled ? "ON" : "OFF", joy_cfg.dev.c_str(),
-      joy_cfg.require_deadman ? "ON" : "OFF", telemetry_hz);
+      "Patrol Bridge (Hardware/Transport) aktif -> STM32 %s:%d | telem UDP %d (50 Hz) | "
+      "cmd=%s | TF=%s | GCS=%s",
+      stm_ip_.c_str(), cmd_port_, telem_port, cmd_vel_topic.c_str(),
+      publish_tf_ ? "ON" : "OFF",
+      comm_enabled_ ? (has_gcs_addr_ ? gcs_ip_.c_str() : "RX_ONLY") : "OFF");
   }
 
   ~PatrolBridge() override
   {
     sendPacket(0, 0, 0, 0, false);
-    if (joy_) {joy_->shutdown();}
+    comm_sock_.close();
     sock_.close();
   }
 
 private:
   using SteadyClock = std::chrono::steady_clock;
 
-  static int64_t steadyNowNs() noexcept
+  void handleLowLevelCmd(std::string_view raw)
   {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-      SteadyClock::now().time_since_epoch()).count();
-  }
+    char buf[32];
+    const std::string_view cmd = trimUpperAscii(raw, buf, sizeof(buf));
+    if (cmd.empty()) {return;}
 
-  void logJoystickConnection(bool connected, int err)
-  {
-    const bool perm_err = (err == EACCES || err == EPERM);
-    const std::string & dev = joy_->activeDevice().empty() ? joy_dev_cfg_ : joy_->activeDevice();
-    if (!joy_state_init_ || connected != prev_joy_connected_) {
-      if (connected) {
-        last_joy_label_ = dev + " (" + joy_->deviceName() + ")";
-        RCLCPP_INFO(get_logger(), "Joystick terhubung: %s", last_joy_label_.c_str());
-      } else if (joy_state_init_) {
-        RCLCPP_WARN(
-          get_logger(),
-          "Joystick terputus: %s; failsafe stop (v=0, w=0, MANUAL) & menunggu sambungan ulang...",
-          last_joy_label_.c_str());
-      } else {
-        RCLCPP_WARN(
-          get_logger(),
-          perm_err ? "Akses joystick %s ditolak (cek grup 'input' / cgroup Docker)" :
-          "Joystick %s belum terhubung; menunggu sambungan (fallback /cmd_vel aktif)...",
-          dev.c_str());
+    const auto now = SteadyClock::now();
+    if (cmd == "MANUAL") {
+      manual_until_ = now + kPulseHold;
+    } else if (cmd == "AUTO") {
+      if (!estop_hw_) {
+        auto_until_ = now + kPulseHold;
       }
-      joy_state_init_ = true;
-      prev_joy_connected_ = connected;
-      prev_joy_err_ = err;
-    } else if (!connected && err != prev_joy_err_) {
-      if (perm_err) {
-        RCLCPP_WARN(
-          get_logger(), "Akses joystick %s ditolak (cek grup 'input' / cgroup Docker)",
-          dev.c_str());
+    } else if (cmd == "RESET") {
+      diag_ = 0U;
+      have_diag_ = false;
+      manual_until_ = now + kPulseHold;
+    } else if (cmd.size() > 5U && cmd.substr(0, 5U) == "DIAG:") {
+      if (estop_hw_) {return;}
+      char num_buf[8];
+      const size_t nlen = std::min(cmd.size() - 5U, sizeof(num_buf) - 1U);
+      std::memcpy(num_buf, cmd.data() + 5U, nlen);
+      num_buf[nlen] = '\0';
+      char * end = nullptr;
+      const long ch = std::strtol(num_buf, &end, 10);
+      if (end != num_buf && *end == '\0' && ch >= 0 && ch <= 8) {
+        diag_ = static_cast<uint8_t>(ch);
+        last_diag_ = now;
+        have_diag_ = (diag_ > 0U);
       }
-      prev_joy_err_ = err;
     }
   }
 
   void onLoopTick()
   {
-    const int64_t now_ns = steadyNowNs();
-    pollTelem(now_ns);
-    pollJoystickAndSendCmd(now_ns);
-    maybePublishTelemetry(now_ns);
+    pollTelem();
+    pollCommLink();
+    sendSafeCmd();
   }
 
   void sendPacket(int16_t v, int16_t w, uint8_t diag, uint8_t btn, bool track_link = true)
@@ -455,68 +396,62 @@ private:
     tx_ok_ = ok;
   }
 
-  void pollJoystickAndSendCmd(int64_t now_ns)
+  void sendSafeCmd()
   {
     const auto now = SteadyClock::now();
-    const patrol_bridge::ControlOutput ctrl = joy_->poll(now_ns);
-    if (joy_enabled_) {
-      logJoystickConnection(ctrl.joy_connected, joy_->lastOpenError());
+    const bool cmd_fresh = have_cmd_ && (now - last_cmd_tp_) <= cmd_timeout_dur_;
+
+    if (have_cmd_ && !cmd_fresh && !watchdog_tripped_) {
+      watchdog_tripped_ = true;
+      RCLCPP_WARN(
+        get_logger(),
+        "[WATCHDOG] Perintah gerak timeout (>%.2fs); motor dinolkan secara deterministik",
+        cmd_timeout_sec_);
     }
 
-    if (ctrl.estop_active != prev_estop_) {
-      prev_estop_ = ctrl.estop_active;
-      if (ctrl.estop_active) {
-        RCLCPP_ERROR(get_logger(), "[SAFETY] E-STOP AKTIF -> motor dikunci 0 & mode MANUAL");
-      } else {
-        RCLCPP_INFO(get_logger(), "[SAFETY] E-STOP dibersihkan");
-      }
+    double lin_mps = 0.0;
+    double ang_rad_s = 0.0;
+    if (!estop_hw_ && cmd_fresh) {
+      lin_mps = last_cmd_lin_;
+      ang_rad_s = last_cmd_ang_;
     }
 
-    if (ctrl.req_manual) {manual_until_ = now + kPulseHold;}
-    if (ctrl.req_auto && !ctrl.estop_active) {auto_until_ = now + kPulseHold;}
-
-    last_cmd_source_ = ctrl.source;
-    low_level_.onSafetyInput(ctrl.estop_active, ctrl.disconnect_hold);
-
-    const double vn = std::clamp(ctrl.linear_mps / v_max_mps_, -1.0, 1.0);
+    const double vn = std::clamp(lin_mps / v_max_mps_, -1.0, 1.0);
     const double wn =
-      std::clamp(ctrl.angular_rad_s * track_width_m_ / (2.0 * v_max_mps_), -1.0, 1.0);
+      std::clamp(ang_rad_s * track_width_m_ / (2.0 * v_max_mps_), -1.0, 1.0);
     const uint8_t diag =
-      (!ctrl.estop_active && have_diag_ && (now - last_diag_) < kPulseHold) ? diag_ : 0U;
+      (!estop_hw_ && have_diag_ && (now - last_diag_) < kPulseHold) ? diag_ : 0U;
     const uint8_t btn = (now < manual_until_ ? proto::kBtnManual : 0U) |
-      ((!ctrl.estop_active && now < auto_until_) ? proto::kBtnAuto : 0U);
+      ((!estop_hw_ && now < auto_until_) ? proto::kBtnAuto : 0U);
     sendPacket(
       static_cast<int16_t>(std::lround(vn * kCmdScale)),
       static_cast<int16_t>(std::lround(wn * kCmdScale)), diag, btn);
-
-    if (ctrl.joy_active) {
-      RCLCPP_INFO_THROTTLE(
-        get_logger(), *get_clock(), kCmdLogMs,
-        "[JOYSTICK] lin=%.2f m/s, ang=%.2f rad/s", ctrl.linear_mps, ctrl.angular_rad_s);
-    }
   }
 
-  void maybePublishTelemetry(int64_t now_ns)
+  void pollCommLink()
   {
-    if (has_telem_pub_ && (now_ns - last_telem_pub_ns_) < telemetry_period_ns_) {return;}
-    has_telem_pub_ = true;
-    last_telem_pub_ns_ = now_ns;
-
-    const patrol_bridge::TelemetryPayload payload = low_level_.buildTelemetry(now_ns);
-    if (patrol_bridge::encodeTelemetry(
-        payload, telem_raw_msg_.data.data(), telem_raw_msg_.data.size()) ==
-      patrol_bridge::kTelemetryFrameBytes)
-    {
-      telem_raw_pub_->publish(telem_raw_msg_);
-    }
-
-    if (telem_json_pub_->get_subscription_count() > 0U) {
-      formatTelemetryJson(payload, last_cmd_source_, telem_json_msg_.data);
-      telem_json_pub_->publish(telem_json_msg_);
+    if (!comm_enabled_) {return;}
+    std::array<char, kCommRxBufBytes> buf{};
+    for (int iter = 0; iter < kMaxCommDrain; ++iter) {
+      const int n = comm_sock_.recv(buf.data(), buf.size());
+      if (n <= 0) {break;}
+      if (n > static_cast<int>(buf.size())) {continue;}
+      size_t a = 0U, b = static_cast<size_t>(n);
+      while (a < b && std::isspace(static_cast<unsigned char>(buf[a])) != 0) {++a;}
+      while (b > a && std::isspace(static_cast<unsigned char>(buf[b - 1U])) != 0) {--b;}
+      if (a == b) {continue;}
+      bool printable = true;
+      for (size_t i = a; i < b; ++i) {
+        const auto c = static_cast<unsigned char>(buf[i]);
+        if (c < 0x20U || c > 0x7EU) {printable = false; break;}
+      }
+      if (!printable) {continue;}
+      comm_cmd_msg_.data.assign(buf.data() + a, b - a);
+      comm_cmd_pub_->publish(comm_cmd_msg_);
     }
   }
 
-  void pollTelem(int64_t now_ns)
+  void pollTelem()
   {
     std::array<uint8_t, kUdpRxBufBytes> buf{};
     for (int iter = 0; iter < kMaxTelemDrain; ++iter) {
@@ -527,11 +462,11 @@ private:
       std::memcpy(&t, buf.data(), sizeof(t));
       if (t.magic0 != proto::kTelemMagic0 || t.magic1 != proto::kTelemMagic1 ||
         t.chk != proto::xorChecksum(&t, sizeof(t) - 1U)) {continue;}
-      handleTelem(t, now_ns);
+      handleTelem(t);
     }
   }
 
-  void handleTelem(const proto::TelemPacket & t, int64_t now_ns)
+  void handleTelem(const proto::TelemPacket & t)
   {
     const bool imu_ok = (t.flags & proto::kFlagImuOk) != 0;
     RCLCPP_INFO_THROTTLE(
@@ -544,7 +479,7 @@ private:
     const auto stamp = this->now();
     const double yaw_ros = imu_ok ? publishImu(t, stamp) : 0.0;
     publishOdom(t, stamp, imu_ok, yaw_ros);
-    low_level_.onStmTelem(t, last_odom_vx_mps_, now_ns);
+    publishLowLevelStatus(t);
     publishTelemetryAux(t);
   }
 
@@ -639,6 +574,33 @@ private:
     tf_->sendTransform(tf);
   }
 
+  void publishLowLevelStatus(const proto::TelemPacket & t)
+  {
+    patrol_bridge::LowLevelMcuStatus st{};
+    st.seq = t.seq;
+    st.tick_ms = t.tick_ms;
+    st.mode = t.mode;
+    st.flags = t.flags;
+    st.pwm_l = t.pwmL;
+    st.pwm_r = t.pwmR;
+    st.rpm_l =
+      0.5 * (std::abs(static_cast<double>(t.rpm10[0])) +
+      std::abs(static_cast<double>(t.rpm10[1]))) * kDps10ToDps;
+    st.rpm_r =
+      0.5 * (std::abs(static_cast<double>(t.rpm10[2])) +
+      std::abs(static_cast<double>(t.rpm10[3]))) * kDps10ToDps;
+    st.vx_mps = last_odom_vx_mps_;
+    st.estop_hw = estop_hw_;
+    st.watchdog_tripped = watchdog_tripped_;
+
+    patrol_bridge::formatLowLevelStatusJson(st, ll_status_msg_.data);
+    ll_status_pub_->publish(ll_status_msg_);
+
+    std_msgs::msg::UInt16 fault_msg;
+    fault_msg.data = patrol_bridge::computeHardwareFaultBits(st);
+    ll_fault_pub_->publish(fault_msg);
+  }
+
   void publishTelemetryAux(const proto::TelemPacket & t)
   {
     std_msgs::msg::Float32MultiArray arr;
@@ -654,44 +616,41 @@ private:
   }
 
   patrol_bridge::UdpSocket sock_;
-  std::unique_ptr<patrol_bridge::JoystickIntegrator> joy_;
-  patrol_bridge::LowLevelIntegrator low_level_;
-  std::string stm_ip_, joy_dev_cfg_, last_joy_label_;
+  patrol_bridge::UdpSocket comm_sock_;
+  std::string stm_ip_, gcs_ip_;
   int cmd_port_ = proto::kDefaultCmdPort;
-  sockaddr_in stm_addr_{};
+  sockaddr_in stm_addr_{}, gcs_addr_{};
+  bool comm_enabled_ = false, has_gcs_addr_ = false, comm_tx_ok_ = true;
+
   double wheel_radius_m_ = 0.05, track_width_m_ = 0.30, counts_per_rev_ = 537.6;
   double rpm_target_ = 100.0, cmd_timeout_sec_ = 0.5, v_max_mps_ = 0.0, imu_yaw_offset_deg_ = 0.0;
-  bool use_imu_yaw_ = false, publish_tf_ = true, have_diag_ = false,
-    tx_ok_ = true, have_prev_ = false;
-  bool joy_enabled_ = true, joy_state_init_ = false, prev_joy_connected_ = false;
-  bool prev_estop_ = false, has_telem_pub_ = false;
-  int prev_joy_err_ = 0;
-  int64_t telemetry_period_ns_ = 100000000LL, last_telem_pub_ns_ = 0;
+  SteadyClock::duration cmd_timeout_dur_{};
+  bool use_imu_yaw_ = false, publish_tf_ = true, have_diag_ = false;
+  bool tx_ok_ = true, have_prev_ = false, have_cmd_ = false;
+  bool estop_hw_ = false, watchdog_tripped_ = false;
+  double last_cmd_lin_ = 0.0, last_cmd_ang_ = 0.0;
   double x_m_ = 0.0, y_m_ = 0.0, yaw_rad_ = 0.0, last_odom_vx_mps_ = 0.0;
-  uint8_t seq_ = 0, diag_ = 0;
-  patrol_bridge::CommandSource last_cmd_source_ = patrol_bridge::CommandSource::NONE;
-  SteadyClock::time_point last_diag_{}, auto_until_{}, manual_until_{};
+  uint8_t seq_ = 0U, diag_ = 0U;
+  SteadyClock::time_point last_cmd_tp_{}, last_diag_{}, auto_until_{}, manual_until_{};
   std::array<int32_t, 4> prev_enc_{};
-  uint32_t prev_tick_ms_ = 0;
-  std_msgs::msg::UInt8MultiArray telem_raw_msg_;
-  std_msgs::msg::String telem_json_msg_;
+  uint32_t prev_tick_ms_ = 0U;
+  std_msgs::msg::String ll_status_msg_;
+  std_msgs::msg::String comm_cmd_msg_;
 
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr ll_status_pub_, comm_cmd_pub_;
+  rclcpp::Publisher<std_msgs::msg::UInt16>::SharedPtr ll_fault_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr rpm_pub_, cur_pub_;
   rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr flags_pub_, mode_pub_;
-  rclcpp::Publisher<std_msgs::msg::UInt8MultiArray>::SharedPtr telem_raw_pub_;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr telem_json_pub_;
   std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_;
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr estop_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr ll_cmd_sub_;
   rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr diag_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::NavSatFix>::SharedPtr gps_fix_sub_;
-  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr gps_hdop_sub_, batt_sub_;
-  rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr gps_sat_sub_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr perception_sub_;
+  rclcpp::Subscription<std_msgs::msg::UInt8MultiArray>::SharedPtr comm_telem_sub_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr auto_srv_, manual_srv_;
-  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr estop_srv_, clear_estop_srv_;
   rclcpp::TimerBase::SharedPtr loop_timer_;
 };
 

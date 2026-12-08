@@ -582,4 +582,81 @@ TEST(IntegratorTest, CogFusesOnlyDuringStraightFastMotionAndCorrectsMagBias)
   EXPECT_NEAR(integ.step(t).ekf.heading_rad, true_yaw, 0.08);
 }
 
+TEST(IntegratorTest, EkfOdomAvoidsImuDoubleCountingAndPreservesContinuity)
+{
+  IntegratorConfig cfg;
+  cfg.zupt_enabled = false;  // Isolate pure EKF yaw integration from ZUPT exit debounce
+  PatrolIntegrator integ(cfg);
+  int64_t t = 1 * kSec;
+
+  // Initial alignment at yaw = 0 rad (both frames start aligned at 0).
+  feedImu(integ, 0.0, 0.0, t);
+  feedOdom(integ, 0.0, 0.0, t);
+  ASSERT_NEAR(integ.step(t).odom_filtered_pose.yaw, 0.0, 1e-6);
+
+  // Sustained +0.35 rad magnetometer shift with zero gyro_z and zero encoder wz:
+  // ekf_odom must NOT double-count absolute IMU yaw, while ekf_map tracks global yaw.
+  for (int i = 0; i < 40; ++i) {
+    t += 50 * kMs;
+    feedImu(integ, 0.35, 0.0, t);
+    feedOdom(integ, 0.0, 0.0, t);
+    integ.step(t);
+  }
+  auto ws = integ.step(t);
+  EXPECT_NEAR(ws.odom_filtered_pose.yaw, 0.0, 1e-3);
+  EXPECT_NEAR(ws.ekf.heading_rad, 0.35, 0.05);
+  EXPECT_NEAR(ws.map_to_odom.yaw, ws.ekf.heading_rad, 1e-3);
+
+  // Turn using gyro_z = 0.5 rad/s for 2 s (1.0 rad total): ekf_odom integrates gyro cleanly.
+  double sim_yaw = 0.35;
+  for (int i = 0; i < 40; ++i) {
+    t += 50 * kMs;
+    sim_yaw += 0.5 * 0.05;
+    feedImu(integ, sim_yaw, 0.5, t);
+    feedOdom(integ, 0.0, 0.5, t);
+    integ.step(t);
+  }
+  ws = integ.step(t);
+  EXPECT_NEAR(ws.odom_filtered_pose.yaw, 1.0, 0.08);
+  EXPECT_NEAR(ws.ekf.heading_rad, 1.35, 0.08);
+}
+
+TEST(IntegratorTest, EkfBypassModeFallsBackToRawOdomAndImu)
+{
+  IntegratorConfig cfg;
+  cfg.ekf_enabled = false;
+  cfg.datum_avg_samples = 1;
+  ASSERT_TRUE(cfg.isValid());
+  PatrolIntegrator integ(cfg);
+
+  // Build quaternion for roll = +10 deg, pitch = -5 deg, yaw = +90 deg (North).
+  const double r = 10.0 * kPi / 180.0;
+  const double p = -5.0 * kPi / 180.0;
+  const double y = 90.0 * kPi / 180.0;
+  const double cr = std::cos(r * 0.5), sr = std::sin(r * 0.5);
+  const double cp = std::cos(p * 0.5), sp = std::sin(p * 0.5);
+  const double cy = std::cos(y * 0.5), sy = std::sin(y * 0.5);
+  const double qw = cr * cp * cy + sr * sp * sy;
+  const double qx = sr * cp * cy - cr * sp * sy;
+  const double qy = cr * sp * cy + sr * cp * sy;
+  const double qz = cr * cp * sy - sr * sp * cy;
+
+  const int64_t t = 2 * kSec;
+  EXPECT_TRUE(integ.onImu(qx, qy, qz, qw, 0.1, 0.0, 0.0, t, 0.02, 0.0025));
+  EXPECT_TRUE(feedOdom(integ, 0.4, 0.1, t));
+  feedGps(integ, kRefLat, kRefLon, 1.2, t, 15.0, 8);
+
+  const auto ws = integ.step(t);
+  EXPECT_FALSE(ws.ekf.valid);
+  EXPECT_EQ(ws.localization_mode, LocalizationMode::NONE);
+  EXPECT_EQ(ws.system_status, SystemHealth::OK);
+  EXPECT_EQ(ws.heading_source, HeadingSource::IMU);
+  EXPECT_NEAR(ws.fused_heading_deg, 90.0, 0.05);
+  EXPECT_NEAR(ws.imu.roll_deg, 10.0, 0.05);
+  EXPECT_NEAR(ws.imu.pitch_deg, -5.0, 0.05);
+  EXPECT_TRUE(ws.odom.valid);
+  EXPECT_NEAR(ws.odom.vx, 0.4, 1e-6);
+  EXPECT_TRUE(ws.gps.datum_ready);
+}
+
 }  // namespace
