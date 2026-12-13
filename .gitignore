@@ -1,7 +1,10 @@
-# ROS 2 workspace artifacts
+# ROS 2 workspace & colcon/ctest artifacts
 build/
 install/
 log/
+.colcon/
+Testing/
+.pytest_cache/
 
 # STM32CubeIDE / Eclipse build & workspace metadata
 firmware/Patrol/

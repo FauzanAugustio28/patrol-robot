@@ -15,16 +15,27 @@ def generate_launch_description():
     args = [
         arg('model_path', '', 'Path model (.engine/.onnx); kosong = deteksi otomatis'),
         arg('backend', 'auto', 'Backend inferensi: auto, tensorrt, onnxruntime, atau opencv'),
-        arg('imgsz', '640', 'Ukuran input inferensi (kelipatan 32, default 640)'),
+        arg(
+            'input_width', '640',
+            'Lebar input inferensi (kelipatan 32; diabaikan jika model statis)',
+        ),
+        arg(
+            'input_height', '384',
+            'Tinggi input inferensi (384 utk 16:9, 640 utk 1:1; otomatis dari model statis)',
+        ),
+        arg(
+            'imgsz', '0',
+            'Override persegi legacy (jika > 0, set input_width = input_height = imgsz)',
+        ),
         arg('conf_thresh', '0.45', 'Ambang confidence deteksi (0.0..1.0)'),
         arg('iou_thresh', '0.45', 'Ambang IoU untuk NMS (0.0..1.0)'),
-        arg('max_fps', '15.0', 'Batas FPS maksimum untuk menjaga headroom GPU/CPU'),
+        arg('max_fps', '30.0', 'Batas FPS maksimum inferensi (default 30.0 Hz)'),
         arg('use_direct_camera', 'true', 'Kamera USB UVC langsung (true) atau topik ROS (false)'),
         arg('camera_source', '0', 'Sumber kamera: indeks (0), /dev/videoX, RTSP, atau video'),
         arg('camera_width', '640', 'Lebar resolusi capture kamera V4L2/UVC (piksel)'),
         arg('camera_height', '480', 'Tinggi resolusi capture kamera V4L2/UVC (piksel)'),
         arg('camera_fps', '30.0', 'Target FPS capture kamera V4L2/UVC'),
-        arg('stereo_left', 'false', 'Potong separuh kiri frame (fallback UVC ZED 2 tanpa SDK)'),
+        arg('stereo_left', 'false', 'Potong separuh kiri frame (fallback UVC ZED 2i/2 tanpa SDK)'),
         arg('image_topic', '/camera/image_raw', 'Topik gambar ROS (use_direct_camera:=false)'),
         arg('depth_enabled', 'false', 'Aktifkan ekstraksi jarak 3D dari depth map ZED'),
         arg('depth_topic', '/zed/zed_node/depth/depth_registered', 'Topik depth map ZED'),
@@ -33,13 +44,15 @@ def generate_launch_description():
     ]
 
     detector_node = Node(
-        package='patrol_perception',
+        package='patrol_vision',
         executable='yolo_detector_node',
         name='yolo_detector_node',
         output='screen',
         parameters=[{
             'model_path': LaunchConfiguration('model_path'),
             'backend': LaunchConfiguration('backend'),
+            'input_width': param('input_width', int),
+            'input_height': param('input_height', int),
             'imgsz': param('imgsz', int),
             'conf_thresh': param('conf_thresh', float),
             'iou_thresh': param('iou_thresh', float),

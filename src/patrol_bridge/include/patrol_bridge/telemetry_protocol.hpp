@@ -440,7 +440,7 @@ private:
   uint64_t rejected_ = 0U;
 };
 
-// Minimal zero-allocation extractor for patrol_perception /perception/detections_json 2D payload.
+// Minimal zero-allocation extractor for patrol_vision /perception/detections_json 2D payload.
 // Reads "counts":{"person":N} first; falls back to counting "label":"person" entries.
 inline int extractPersonCountJson(std::string_view json) noexcept
 {

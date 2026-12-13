@@ -1,7 +1,8 @@
 // Copyright 2026 Patrol Robot Workspace
-// YOLOv11s C++17 preprocessing, dynamic [1, 4+C, N] decode, class-aware NMS, and multi-backend runtime.
+// YOLOv11s C++17 rectangular/square letterbox, dynamic [1, 4+C, N] decode, class-aware NMS,
+// and zero-copy multi-backend runtime (TensorRT 8.5.2 / 10.x, ONNX Runtime, OpenCV DNN).
 
-#include "patrol_perception/yolo11_engine.hpp"
+#include "patrol_vision/yolo11_engine.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@
 #include <fstream>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 #include <opencv2/dnn.hpp>
 #include <opencv2/imgproc.hpp>
@@ -29,13 +31,13 @@
 #include <onnxruntime_cxx_api.h>
 #endif
 
-namespace patrol_perception
+namespace patrol_vision
 {
 namespace
 {
 
 constexpr int kNumCocoClasses = 80;
-constexpr int kNmsClassOffset = 8192;  // Separates classes in cv::dnn::NMSBoxes (OpenCV 4.5+ safe)
+constexpr int kNmsClassOffset = 8192;  // Separates classes in cv::dnn::NMSBoxes without per-class loops
 
 constexpr std::array<const char *, kNumCocoClasses> kCocoNames = {
   "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck",
@@ -81,7 +83,7 @@ bool extract2dDims(const std::vector<int64_t> & shape, int & rows, int & cols) n
 }
 
 // ============================================================================
-// Backend 1: TensorRT C++ (Jetson TRT 8.5.2 & Ubuntu 24.04 TRT 10.x)
+// Backend 1: TensorRT C++ (Jetson AGX Xavier TRT 8.5.2 & x86_64 TRT 10.x)
 // ============================================================================
 #ifdef PATROL_USE_TENSORRT
 
@@ -103,15 +105,18 @@ public:
 
   ~TensorRtBackend() override
   {
+    if (stream_ != nullptr) {cudaStreamSynchronize(stream_);}
     context_.reset();
     engine_.reset();
     runtime_.reset();
+    if (h_input_ != nullptr) {cudaFreeHost(h_input_);}
+    if (h_output_ != nullptr) {cudaFreeHost(h_output_);}
     if (d_input_ != nullptr) {cudaFree(d_input_);}
     if (d_output_ != nullptr) {cudaFree(d_output_);}
     if (stream_ != nullptr) {cudaStreamDestroy(stream_);}
   }
 
-  bool load(const std::string & engine_path, int imgsz, std::string & err_msg)
+  bool load(const std::string & engine_path, int & io_w, int & io_h, std::string & err_msg)
   {
     std::ifstream file(engine_path, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
@@ -165,7 +170,7 @@ public:
       const auto dtype = engine_->getTensorDataType(tname);
       if (dtype != nvinfer1::DataType::kFLOAT) {
         err_msg = std::string("Tensor I/O '") + tname +
-          "' bukan FP32 (compile trtexec tanpa --inputIOFormats=fp16)";
+          "' bukan FP32 (kompilasi trtexec --fp16 tetap mempertahankan I/O FP32 secara default)";
         return false;
       }
       if (mode == nvinfer1::TensorIOMode::kINPUT && !found_in) {
@@ -185,7 +190,8 @@ public:
       const auto dims = engine_->getBindingDimensions(i);
       const auto dtype = engine_->getBindingDataType(i);
       if (dtype != nvinfer1::DataType::kFLOAT) {
-        err_msg = "Binding TensorRT bukan FP32 (compile trtexec standar --fp16 dengan I/O FP32)";
+        err_msg =
+          "Binding TensorRT bukan FP32 (kompilasi trtexec --fp16 tanpa mengubah format I/O)";
         return false;
       }
       if (engine_->bindingIsInput(i) && !found_in) {
@@ -200,9 +206,31 @@ public:
     }
 #endif
 
-    if (!found_in || !found_out) {
-      err_msg = "Engine TensorRT tidak memiliki pasangan tensor input/output yang valid";
+    if (!found_in || !found_out || in_dims.nbDims != 4 || in_dims.d[1] != 3) {
+      err_msg = "Engine TensorRT tidak memiliki tensor input NCHW [1, 3, H, W] & output yang valid";
       return false;
+    }
+
+    // Adopt static [1, 3, H, W] directly from serialized engine metadata, or bind dynamic profile.
+    if (in_dims.d[2] > 0 && in_dims.d[3] > 0) {
+      io_h = static_cast<int>(in_dims.d[2]);
+      io_w = static_cast<int>(in_dims.d[3]);
+    } else {
+      nvinfer1::Dims4 runtime_in{1, 3, io_h, io_w};
+#if NV_TENSORRT_MAJOR >= 10
+      if (!context_->setInputShape(input_name_.c_str(), runtime_in)) {
+        err_msg = "TensorRT setInputShape gagal untuk profil dinamis";
+        return false;
+      }
+      out_dims = context_->getTensorShape(output_name_.c_str());
+#else
+      if (!context_->setBindingDimensions(input_idx_, runtime_in)) {
+        err_msg = "TensorRT setBindingDimensions gagal untuk profil dinamis";
+        return false;
+      }
+      out_dims = context_->getBindingDimensions(output_idx_);
+#endif
+      in_dims = runtime_in;
     }
 
     auto volume = [](const nvinfer1::Dims & d) -> size_t {
@@ -215,14 +243,10 @@ public:
         return total;
       };
 
-    const size_t expected_in = 3ULL * static_cast<size_t>(imgsz) * static_cast<size_t>(imgsz);
     input_elems_ = volume(in_dims);
     output_elems_ = volume(out_dims);
-    if (input_elems_ != expected_in || output_elems_ == 0) {
-      std::ostringstream oss;
-      oss << "Dimensi engine TensorRT tidak cocok dengan imgsz=" << imgsz
-          << " (input_elems=" << input_elems_ << ", expected=" << expected_in << ")";
-      err_msg = oss.str();
+    if (input_elems_ == 0 || output_elems_ == 0) {
+      err_msg = "Dimensi tensor I/O TensorRT tidak valid (volume = 0)";
       return false;
     }
 
@@ -232,7 +256,7 @@ public:
       out_shape.push_back(static_cast<int64_t>(out_dims.d[i]));
     }
     if (!extract2dDims(out_shape, out_rows_, out_cols_)) {
-      err_msg = "Format dimensi output TensorRT tidak didukung (harus [1, C, N])";
+      err_msg = "Format dimensi output TensorRT tidak didukung (harus [1, 4+C, N])";
       return false;
     }
 
@@ -241,10 +265,15 @@ public:
 
     if (cudaStreamCreate(&stream_) != cudaSuccess ||
       cudaMalloc(&d_input_, input_bytes_) != cudaSuccess ||
-      cudaMalloc(&d_output_, output_bytes_) != cudaSuccess)
+      cudaMalloc(&d_output_, output_bytes_) != cudaSuccess ||
+      cudaMallocHost(reinterpret_cast<void **>(&h_output_), output_bytes_) != cudaSuccess)
     {
-      err_msg = "Alokasi CUDA stream / device buffer TensorRT gagal";
+      err_msg = "Alokasi CUDA stream / device / pinned host buffer TensorRT gagal";
       return false;
+    }
+    // Optional pinned input buffer for true async DMA without staging copy.
+    if (cudaMallocHost(reinterpret_cast<void **>(&h_input_), input_bytes_) != cudaSuccess) {
+      h_input_ = nullptr;
     }
 
 #if NV_TENSORRT_MAJOR >= 10
@@ -259,19 +288,23 @@ public:
     bindings_[static_cast<size_t>(output_idx_)] = d_output_;
 #endif
 
+    const bool is_fp16_named = toLower(engine_path).find("fp16") != std::string::npos;
     backend_name_ = "TensorRT " + std::to_string(NV_TENSORRT_MAJOR) + "." +
-      std::to_string(NV_TENSORRT_MINOR) + "." + std::to_string(NV_TENSORRT_PATCH) + " (GPU)";
+      std::to_string(NV_TENSORRT_MINOR) + "." + std::to_string(NV_TENSORRT_PATCH) +
+      (is_fp16_named ? " (GPU FP16)" : " (GPU)");
     return true;
   }
 
   std::string name() const override {return backend_name_;}
+  float * hostInputBuffer() noexcept override {return h_input_;}
 
   bool infer(
-    const float * input_nchw, int /*imgsz*/,
-    std::vector<float> & output, int & out_rows, int & out_cols,
+    const float * input_nchw, int /*net_w*/, int /*net_h*/,
+    const float * & out_data, int & out_rows, int & out_cols,
     std::string & err_msg) override
   {
-    if (cudaMemcpyAsync(d_input_, input_nchw, input_bytes_, cudaMemcpyHostToDevice, stream_) !=
+    const float * src = (h_input_ != nullptr && input_nchw == h_input_) ? h_input_ : input_nchw;
+    if (cudaMemcpyAsync(d_input_, src, input_bytes_, cudaMemcpyHostToDevice, stream_) !=
       cudaSuccess)
     {
       err_msg = "cudaMemcpyAsync H2D gagal";
@@ -290,8 +323,7 @@ public:
     }
 #endif
 
-    output.resize(output_elems_);
-    if (cudaMemcpyAsync(output.data(), d_output_, output_bytes_, cudaMemcpyDeviceToHost, stream_) !=
+    if (cudaMemcpyAsync(h_output_, d_output_, output_bytes_, cudaMemcpyDeviceToHost, stream_) !=
       cudaSuccess)
     {
       err_msg = "cudaMemcpyAsync D2H gagal";
@@ -302,6 +334,7 @@ public:
       return false;
     }
 
+    out_data = h_output_;
     out_rows = out_rows_;
     out_cols = out_cols_;
     return true;
@@ -309,7 +342,6 @@ public:
 
 private:
   TrtLogger logger_;
-  // Destruction order: context_ -> engine_ -> runtime_ (reverse of declaration order).
   std::unique_ptr<nvinfer1::IRuntime> runtime_;
   std::unique_ptr<nvinfer1::ICudaEngine> engine_;
   std::unique_ptr<nvinfer1::IExecutionContext> context_;
@@ -317,6 +349,8 @@ private:
   cudaStream_t stream_ = nullptr;
   void * d_input_ = nullptr;
   void * d_output_ = nullptr;
+  float * h_input_ = nullptr;
+  float * h_output_ = nullptr;
   size_t input_elems_ = 0;
   size_t output_elems_ = 0;
   size_t input_bytes_ = 0;
@@ -338,7 +372,7 @@ private:
 #endif  // PATROL_USE_TENSORRT
 
 // ============================================================================
-// Backend 2: ONNX Runtime C++ (CUDA EP -> smooth multi-threaded CPU fallback)
+// Backend 2: ONNX Runtime C++ (CUDA EP -> multi-threaded CPU fallback)
 // ============================================================================
 #ifdef PATROL_USE_ONNXRUNTIME
 
@@ -346,11 +380,13 @@ class OnnxRuntimeBackend final : public InferenceBackend
 {
 public:
   OnnxRuntimeBackend()
-  : env_(ORT_LOGGING_LEVEL_WARNING, "patrol_perception"),
+  : env_(ORT_LOGGING_LEVEL_WARNING, "patrol_vision"),
     mem_info_(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault))
   {}
 
-  bool load(const std::string & onnx_path, int imgsz, int num_threads, std::string & err_msg)
+  bool load(
+    const std::string & onnx_path, int & io_w, int & io_h, int num_threads,
+    std::string & fallback_note, std::string & err_msg)
   {
     const int threads = (num_threads > 0) ?
       num_threads : std::max(1, static_cast<int>(std::thread::hardware_concurrency()) / 2);
@@ -371,8 +407,10 @@ public:
       cuda_session_opts.AppendExecutionProvider_CUDA(cuda_opts);
       session_ = std::make_unique<Ort::Session>(env_, onnx_path.c_str(), cuda_session_opts);
       using_cuda = true;
-    } catch (const Ort::Exception &) {
+    } catch (const Ort::Exception & cuda_err) {
       using_cuda = false;
+      fallback_note = std::string("ONNX Runtime CUDA EP tidak tersedia (") + cuda_err.what() +
+        "), fallback ke CPU EP";
       try {
         auto cpu_session_opts = makeBaseOpts();
         session_ = std::make_unique<Ort::Session>(env_, onnx_path.c_str(), cpu_session_opts);
@@ -386,13 +424,19 @@ public:
       Ort::AllocatorWithDefaultOptions allocator;
       input_name_ = session_->GetInputNameAllocated(0, allocator).get();
       output_name_ = session_->GetOutputNameAllocated(0, allocator).get();
+
+      const auto in_shape = session_->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+      if (in_shape.size() == 4) {
+        if (in_shape[2] > 0) {io_h = static_cast<int>(in_shape[2]);}
+        if (in_shape[3] > 0) {io_w = static_cast<int>(in_shape[3]);}
+      }
     } catch (const Ort::Exception & e) {
       err_msg = std::string("ONNX Runtime gagal membaca metadata tensor: ") + e.what();
       return false;
     }
 
-    input_shape_ = {1, 3, static_cast<int64_t>(imgsz), static_cast<int64_t>(imgsz)};
-    input_elems_ = 3ULL * static_cast<size_t>(imgsz) * static_cast<size_t>(imgsz);
+    input_shape_ = {1, 3, static_cast<int64_t>(io_h), static_cast<int64_t>(io_w)};
+    input_elems_ = 3ULL * static_cast<size_t>(io_h) * static_cast<size_t>(io_w);
     backend_name_ = using_cuda ?
       "ONNXRuntime CUDA" : ("ONNXRuntime CPU (" + std::to_string(threads) + "T)");
     return true;
@@ -401,8 +445,8 @@ public:
   std::string name() const override {return backend_name_;}
 
   bool infer(
-    const float * input_nchw, int /*imgsz*/,
-    std::vector<float> & output, int & out_rows, int & out_cols,
+    const float * input_nchw, int /*net_w*/, int /*net_h*/,
+    const float * & out_data, int & out_rows, int & out_cols,
     std::string & err_msg) override
   {
     try {
@@ -412,24 +456,21 @@ public:
 
       const char * in_names[] = {input_name_.c_str()};
       const char * out_names[] = {output_name_.c_str()};
-      auto outputs = session_->Run(
+      outputs_ = session_->Run(
         Ort::RunOptions{nullptr}, in_names, &input_tensor, 1, out_names, 1);
 
-      if (outputs.empty()) {
+      if (outputs_.empty()) {
         err_msg = "ONNX Runtime mengembalikan output kosong";
         return false;
       }
 
-      const auto shape = outputs[0].GetTensorTypeAndShapeInfo().GetShape();
+      const auto shape = outputs_[0].GetTensorTypeAndShapeInfo().GetShape();
       if (!extract2dDims(shape, out_rows, out_cols)) {
-        err_msg = "Format dimensi output ONNX Runtime tidak didukung (harus [1, C, N])";
+        err_msg = "Format dimensi output ONNX Runtime tidak didukung (harus [1, 4+C, N])";
         return false;
       }
 
-      const size_t total = static_cast<size_t>(out_rows) * static_cast<size_t>(out_cols);
-      output.resize(total);
-      const float * out_ptr = outputs[0].GetTensorData<float>();
-      std::memcpy(output.data(), out_ptr, total * sizeof(float));
+      out_data = outputs_[0].GetTensorData<float>();
       return true;
     } catch (const Ort::Exception & e) {
       err_msg = std::string("ONNX Runtime inferensi gagal: ") + e.what();
@@ -441,9 +482,10 @@ private:
   Ort::Env env_;
   Ort::MemoryInfo mem_info_;
   std::unique_ptr<Ort::Session> session_;
+  std::vector<Ort::Value> outputs_;
   std::string input_name_;
   std::string output_name_;
-  std::array<int64_t, 4> input_shape_{1, 3, 640, 640};
+  std::array<int64_t, 4> input_shape_{1, 3, 384, 640};
   size_t input_elems_ = 0;
   std::string backend_name_;
 };
@@ -451,7 +493,7 @@ private:
 #endif  // PATROL_USE_ONNXRUNTIME
 
 // ============================================================================
-// Backend 3: OpenCV DNN (Zero-dependency fallback)
+// Backend 3: OpenCV DNN (Zero-dependency CPU fallback)
 // ============================================================================
 class OpenCvDnnBackend final : public InferenceBackend
 {
@@ -475,34 +517,32 @@ public:
   }
 
   bool infer(
-    const float * input_nchw, int imgsz,
-    std::vector<float> & output, int & out_rows, int & out_cols,
+    const float * input_nchw, int net_w, int net_h,
+    const float * & out_data, int & out_rows, int & out_cols,
     std::string & err_msg) override
   {
     try {
-      int dims[4] = {1, 3, imgsz, imgsz};
+      int dims[4] = {1, 3, net_h, net_w};
       cv::Mat blob(4, dims, CV_32F, const_cast<float *>(input_nchw));
       net_.setInput(blob);
-      cv::Mat out = net_.forward();
-      if (out.empty() || out.type() != CV_32F) {
+      out_ = net_.forward();
+      if (out_.empty() || out_.type() != CV_32F) {
         err_msg = "OpenCV DNN mengembalikan tensor output tidak valid";
         return false;
       }
-      if (!out.isContinuous()) {
-        out = out.clone();
+      if (!out_.isContinuous()) {
+        out_ = out_.clone();
       }
       std::vector<int64_t> shape;
-      shape.reserve(static_cast<size_t>(out.dims));
-      for (int i = 0; i < out.dims; ++i) {
-        shape.push_back(static_cast<int64_t>(out.size[i]));
+      shape.reserve(static_cast<size_t>(out_.dims));
+      for (int i = 0; i < out_.dims; ++i) {
+        shape.push_back(static_cast<int64_t>(out_.size[i]));
       }
       if (!extract2dDims(shape, out_rows, out_cols)) {
-        err_msg = "Dimensi output OpenCV DNN tidak didukung (harus [1, C, N])";
+        err_msg = "Dimensi output OpenCV DNN tidak didukung (harus [1, 4+C, N])";
         return false;
       }
-      const size_t total = static_cast<size_t>(out_rows) * static_cast<size_t>(out_cols);
-      output.resize(total);
-      std::memcpy(output.data(), out.ptr<float>(), total * sizeof(float));
+      out_data = out_.ptr<float>();
       return true;
     } catch (const cv::Exception & e) {
       err_msg = formatOpenCvError(e.what());
@@ -516,18 +556,18 @@ private:
     std::ostringstream oss;
     oss << "OpenCV " << CV_VERSION << " DNN gagal memuat/menjalankan ONNX YOLOv11s: " << detail;
 #if (CV_VERSION_MAJOR < 4) || (CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR < 10)
-    oss << "\n[SOLUSI] OpenCV < 4.10 tidak mendukung penuh operator atensi C2PSA pada YOLOv11s.\n"
+    oss <<
+      "\n[SOLUSI] OpenCV < 4.10 belum mendukung Split 2-input (opset >= 13) pada blok C2PSA YOLOv11s.\n"
         <<
-      "  - Di Laptop (x86_64): gunakan TensorRT (.engine via './scripts/export_yolo11s.sh engine') "
-        << "atau pasang ONNX Runtime C++ prebuilt ke /opt/onnxruntime lalu rebuild.\n"
+      "  - Di Jetson AGX Xavier (aarch64): kompilasi TensorRT 8.5.2 FP16 via './scripts/export_yolo11s.sh engine'.\n"
         <<
-      "  - Di Jetson AGX Xavier (aarch64): kompilasi model dengan './scripts/export_yolo11s.sh engine' "
-        << "dan gunakan file models/yolo11s_fp16.engine (TensorRT 8.5.2).";
+      "  - Di Laptop (x86_64): gunakan TensorRT (.engine) atau pasang ONNX Runtime C++ ke /opt/onnxruntime.";
 #endif
     return oss.str();
   }
 
   cv::dnn::Net net_;
+  cv::Mat out_;
 };
 
 }  // namespace
@@ -536,7 +576,7 @@ private:
 // Yolo11Detector
 // ============================================================================
 Yolo11Detector::Yolo11Detector(const EngineConfig & cfg)
-: cfg_(cfg)
+: cfg_(cfg), net_w_(cfg.input_width), net_h_(cfg.input_height)
 {}
 
 std::string Yolo11Detector::classLabel(int class_id)
@@ -585,24 +625,38 @@ std::string Yolo11Detector::backendName() const
   return backend_ ? backend_->name() : "uninitialized";
 }
 
+void Yolo11Detector::appendFallbackReason(const std::string & reason)
+{
+  if (reason.empty()) {return;}
+  if (!fallback_reason_.empty()) {fallback_reason_ += "; ";}
+  fallback_reason_ += reason;
+}
+
 bool Yolo11Detector::initialize(std::string & err_msg)
 {
   if (cfg_.model_path.empty()) {
     err_msg = "Parameter model_path kosong";
     return false;
   }
-  if (cfg_.imgsz <= 0 || cfg_.imgsz % 32 != 0) {
-    err_msg = "Parameter imgsz harus kelipatan 32 positif (default 640)";
+  if (cfg_.input_width <= 0 || cfg_.input_width % 32 != 0 ||
+    cfg_.input_height <= 0 || cfg_.input_height % 32 != 0)
+  {
+    err_msg =
+      "Parameter input_width dan input_height harus kelipatan 32 positif (misal 640x384 atau 640x640)";
     return false;
   }
 
   const std::string ext = fileExtLower(cfg_.model_path);
   if (ext == ".pt") {
     err_msg = "Bobot PyTorch (.pt) tidak dijalankan di runtime C++. "
-      "Export satu kali di Laptop dengan './scripts/export_yolo11s.sh onnx yolo11s.pt' "
-      "menjadi models/yolo11s.onnx (atau compile .engine lokal dengan './scripts/export_yolo11s.sh engine').";
+      "Export satu kali dengan './scripts/export_yolo11s.sh onnx yolo11s.pt' lalu compile '.engine' lokal.";
     return false;
   }
+
+  const int req_w = cfg_.input_width;
+  const int req_h = cfg_.input_height;
+  net_w_ = req_w;
+  net_h_ = req_h;
 
   std::string chosen = toLower(cfg_.backend);
   if (chosen.empty() || chosen == "auto") {
@@ -610,34 +664,41 @@ bool Yolo11Detector::initialize(std::string & err_msg)
       chosen = "tensorrt";
     } else if (hasOnnxRuntimeSupport()) {
       chosen = "onnxruntime";
+      if (hasTensorRtSupport()) {
+        appendFallbackReason(
+          "Memuat file .onnx di ONNX Runtime karena model .engine TensorRT tidak diberikan");
+      }
     } else {
       chosen = "opencv";
+      appendFallbackReason(
+        "Memuat file .onnx di OpenCV DNN CPU (kompilasi .engine FP16 via './scripts/export_yolo11s.sh engine' untuk akselerasi GPU)");
     }
   }
 
   if (chosen == "tensorrt" || chosen == "trt") {
 #ifdef PATROL_USE_TENSORRT
     auto trt = std::make_unique<TensorRtBackend>();
-    if (!trt->load(cfg_.model_path, cfg_.imgsz, err_msg)) {
+    if (!trt->load(cfg_.model_path, net_w_, net_h_, err_msg)) {
       return false;
     }
     backend_ = std::move(trt);
 #else
     err_msg = "Backend TensorRT diminta tetapi binary dikompilasi tanpa TensorRT (" +
-      compiledBackendsSummary() + "). Pastikan TensorRT (NvInfer.h / libnvinfer) dan CUDA tersedia "
-      "serta PATROL_ENABLE_TENSORRT=ON.";
+      compiledBackendsSummary() + "). Pastikan NvInfer.h / libnvinfer dan CUDA tersedia.";
     return false;
 #endif
   } else if (chosen == "onnxruntime" || chosen == "ort") {
 #ifdef PATROL_USE_ONNXRUNTIME
     auto ort = std::make_unique<OnnxRuntimeBackend>();
-    if (!ort->load(cfg_.model_path, cfg_.imgsz, cfg_.num_threads, err_msg)) {
+    std::string ort_fallback;
+    if (!ort->load(cfg_.model_path, net_w_, net_h_, cfg_.num_threads, ort_fallback, err_msg)) {
       return false;
     }
+    appendFallbackReason(ort_fallback);
     backend_ = std::move(ort);
 #else
     err_msg = "Backend ONNX Runtime diminta tetapi binary dikompilasi tanpa ONNX Runtime (" +
-      compiledBackendsSummary() + "). Pasang ONNX Runtime C++ ke /opt/onnxruntime lalu rebuild.";
+      compiledBackendsSummary() + ").";
     return false;
 #endif
   } else if (chosen == "opencv" || chosen == "opencv_dnn") {
@@ -652,40 +713,82 @@ bool Yolo11Detector::initialize(std::string & err_msg)
     return false;
   }
 
-  // Pre-allocate all hot-loop buffers once.
-  letterbox_buf_.create(cfg_.imgsz, cfg_.imgsz, CV_8UC3);
-  letterbox_buf_.setTo(cv::Scalar(114, 114, 114));
-  last_frame_w_ = 0;
-  last_frame_h_ = 0;
-  input_nchw_.assign(3ULL * static_cast<size_t>(cfg_.imgsz) * static_cast<size_t>(cfg_.imgsz),
-      0.0f);
-  boxes_buf_.reserve(128);
-  nms_boxes_buf_.reserve(128);
-  scores_buf_.reserve(128);
-  class_ids_buf_.reserve(128);
-  indices_buf_.reserve(64);
-
-  // Single-frame warmup to avoid initial camera latency spike and verify runtime graph.
-  cv::Mat dummy(cfg_.imgsz, cfg_.imgsz, CV_8UC3, cv::Scalar(114, 114, 114));
-  preprocess(dummy);
-  int out_rows = 0;
-  int out_cols = 0;
-  if (!backend_->infer(input_nchw_.data(), cfg_.imgsz, output_buf_, out_rows, out_cols, err_msg)) {
+  if (net_w_ <= 0 || net_h_ <= 0) {
+    err_msg = "Dimensi input model tidak valid";
     backend_.reset();
     return false;
   }
+  if (net_w_ != req_w || net_h_ != req_h) {
+    std::ostringstream note;
+    note << "Dimensi statis model adalah " << net_w_ << "x" << net_h_
+         << " (menggantikan request " << req_w << "x" << req_h << ")";
+    appendFallbackReason(note.str());
+  }
+
+  auto allocateBuffers = [this]() {
+      letterbox_buf_.create(net_h_, net_w_, CV_8UC3);
+      letterbox_buf_.setTo(cv::Scalar(114, 114, 114));
+      last_frame_w_ = 0;
+      last_frame_h_ = 0;
+      if (backend_->hostInputBuffer() == nullptr) {
+        input_nchw_.assign(
+          3ULL * static_cast<size_t>(net_w_) * static_cast<size_t>(net_h_), 0.0f);
+      } else {
+        input_nchw_.clear();
+      }
+      boxes_buf_.reserve(128);
+      nms_boxes_buf_.reserve(128);
+      scores_buf_.reserve(128);
+      class_ids_buf_.reserve(128);
+      indices_buf_.reserve(64);
+      detections_buf_.reserve(64);
+    };
+
+  allocateBuffers();
+
+  // Single-frame warmup verifies runtime graph and eliminates first-frame latency spike.
+  auto runWarmup = [this](const float * & out_ptr, int & out_rows, int & out_cols,
+    std::string & err) {
+      cv::Mat dummy(net_h_, net_w_, CV_8UC3, cv::Scalar(114, 114, 114));
+      float * in_ptr =
+        backend_->hostInputBuffer() ? backend_->hostInputBuffer() : input_nchw_.data();
+      preprocess(dummy, in_ptr);
+      return backend_->infer(in_ptr, net_w_, net_h_, out_ptr, out_rows, out_cols, err);
+    };
+
+  const float * out_ptr = nullptr;
+  int out_rows = 0;
+  int out_cols = 0;
+  if (!runWarmup(out_ptr, out_rows, out_cols, err_msg)) {
+    // OpenCV DNN does not expose static ONNX input dims prior to forward(); retry square WxW once.
+    if ((chosen == "opencv" || chosen == "opencv_dnn") && net_h_ != net_w_) {
+      net_h_ = net_w_;
+      allocateBuffers();
+      std::string retry_err;
+      if (runWarmup(out_ptr, out_rows, out_cols, retry_err)) {
+        err_msg.clear();
+        appendFallbackReason(
+          "Model ONNX statis persegi terdeteksi pada OpenCV DNN (" +
+          std::to_string(net_w_) + "x" + std::to_string(net_h_) + ")");
+      } else {
+        backend_.reset();
+        return false;
+      }
+    } else {
+      backend_.reset();
+      return false;
+    }
+  }
 
   const int num_classes = out_rows - 4;
-  const size_t required_elems =
-    (out_rows > 0 && out_cols > 0) ?
-    static_cast<size_t>(out_rows) * static_cast<size_t>(out_cols) : 0ULL;
-  if (num_classes <= 0 || out_cols <= 0 || output_buf_.size() < required_elems) {
+  if (out_ptr == nullptr || num_classes <= 0 || out_cols <= 0) {
     backend_.reset();
     err_msg = "Dimensi output model tidak valid (harus [1, 4+C, N] dengan C >= 1)";
     return false;
   }
 
   num_classes_ = num_classes;
+  num_proposals_ = out_cols;
   active_classes_.clear();
   if (cfg_.target_classes.empty()) {
     active_classes_.reserve(static_cast<size_t>(num_classes_));
@@ -706,91 +809,63 @@ bool Yolo11Detector::initialize(std::string & err_msg)
   return true;
 }
 
-Yolo11Detector::LetterboxMeta Yolo11Detector::preprocess(const cv::Mat & bgr_frame)
+LetterboxMeta Yolo11Detector::preprocess(const cv::Mat & bgr_frame, float * dst_nchw)
 {
   const int frame_w = bgr_frame.cols;
   const int frame_h = bgr_frame.rows;
-  const int imgsz = cfg_.imgsz;
+  const LetterboxMeta lb = computeLetterbox(frame_w, frame_h, net_w_, net_h_);
 
-  const float scale = std::min(
-    static_cast<float>(imgsz) / static_cast<float>(frame_w),
-    static_cast<float>(imgsz) / static_cast<float>(frame_h));
-  const int new_w = std::clamp(static_cast<int>(std::round(frame_w * scale)), 1, imgsz);
-  const int new_h = std::clamp(static_cast<int>(std::round(frame_h * scale)), 1, imgsz);
-  const int pad_x = (imgsz - new_w) / 2;
-  const int pad_y = (imgsz - new_h) / 2;
-
-  // Refill letterbox border only when input frame resolution changes.
+  // Refill letterbox border only when source resolution changes.
   if (frame_w != last_frame_w_ || frame_h != last_frame_h_) {
     letterbox_buf_.setTo(cv::Scalar(114, 114, 114));
     last_frame_w_ = frame_w;
     last_frame_h_ = frame_h;
   }
 
-  cv::Mat roi = letterbox_buf_(cv::Rect(pad_x, pad_y, new_w, new_h));
-  if (new_w == frame_w && new_h == frame_h) {
+  cv::Mat roi = letterbox_buf_(cv::Rect(lb.pad_x, lb.pad_y, lb.new_w, lb.new_h));
+  if (lb.new_w == frame_w && lb.new_h == frame_h) {
     bgr_frame.copyTo(roi);
   } else {
-    cv::resize(bgr_frame, roi, cv::Size(new_w, new_h), 0.0, 0.0, cv::INTER_LINEAR);
+    cv::resize(bgr_frame, roi, cv::Size(lb.new_w, lb.new_h), 0.0, 0.0, cv::INTER_LINEAR);
   }
 
-  // BGR -> RGB, normalize /255.0f, HWC -> CHW into pre-allocated input_nchw_.
+  // Single-pass BGR uint8 -> planar RGB float [0..1] (auto-vectorized on ARM64 NEON / x86 AVX2).
   constexpr float kInv255 = 1.0f / 255.0f;
-  const int area = imgsz * imgsz;
-  float * dst_r = input_nchw_.data();
-  float * dst_g = dst_r + area;
-  float * dst_b = dst_g + area;
+  const int area = net_w_ * net_h_;
+  float * __restrict dst_r = dst_nchw;
+  float * __restrict dst_g = dst_r + area;
+  float * __restrict dst_b = dst_g + area;
 
-  if (letterbox_buf_.isContinuous()) {
-    const uint8_t * src = letterbox_buf_.ptr<uint8_t>(0);
-    for (int i = 0; i < area; ++i) {
-      const int c = i * 3;
-      dst_b[i] = static_cast<float>(src[c + 0]) * kInv255;
-      dst_g[i] = static_cast<float>(src[c + 1]) * kInv255;
-      dst_r[i] = static_cast<float>(src[c + 2]) * kInv255;
-    }
-  } else {
-    for (int y = 0; y < imgsz; ++y) {
-      const uint8_t * row = letterbox_buf_.ptr<uint8_t>(y);
-      const int row_off = y * imgsz;
-      for (int x = 0; x < imgsz; ++x) {
-        const int idx = row_off + x;
-        const int c = x * 3;
-        dst_b[idx] = static_cast<float>(row[c + 0]) * kInv255;
-        dst_g[idx] = static_cast<float>(row[c + 1]) * kInv255;
-        dst_r[idx] = static_cast<float>(row[c + 2]) * kInv255;
-      }
-    }
+  const uint8_t * __restrict src = letterbox_buf_.ptr<uint8_t>(0);
+  for (int i = 0; i < area; ++i) {
+    const int c = i * 3;
+    dst_b[i] = static_cast<float>(src[c + 0]) * kInv255;
+    dst_g[i] = static_cast<float>(src[c + 1]) * kInv255;
+    dst_r[i] = static_cast<float>(src[c + 2]) * kInv255;
   }
 
-  return {scale, pad_x, pad_y};
+  return lb;
 }
 
-std::vector<Detection> Yolo11Detector::postprocess(
-  const float * output, size_t output_size, int out_rows, int out_cols,
-  int frame_w, int frame_h, const LetterboxMeta & lb)
+void Yolo11Detector::postprocess(
+  const float * output, int out_rows, int out_cols,
+  int frame_w, int frame_h, const LetterboxMeta & lb,
+  std::vector<Detection> & results)
 {
-  std::vector<Detection> results;
+  results.clear();
   const int num_classes = out_rows - 4;
   if (output == nullptr || num_classes <= 0 || out_cols <= 0 ||
     frame_w <= 0 || frame_h <= 0 || active_classes_.empty())
   {
-    return results;
+    return;
   }
 
   const size_t stride = static_cast<size_t>(out_cols);
-  const size_t required_elems = static_cast<size_t>(out_rows) * stride;
-  if (output_size < required_elems) {
-    return results;
-  }
-
-  const float * row_cx = output + 0 * stride;
-  const float * row_cy = output + 1 * stride;
-  const float * row_w = output + 2 * stride;
-  const float * row_h = output + 3 * stride;
-  const float inv_scale = 1.0f / lb.scale;
-  const float pad_xf = static_cast<float>(lb.pad_x);
-  const float pad_yf = static_cast<float>(lb.pad_y);
+  const float * __restrict row_cx = output + 0 * stride;
+  const float * __restrict row_cy = output + 1 * stride;
+  const float * __restrict row_w = output + 2 * stride;
+  const float * __restrict row_h = output + 3 * stride;
+  const float thresh = cfg_.conf_thresh;
 
   boxes_buf_.clear();
   nms_boxes_buf_.clear();
@@ -798,54 +873,48 @@ std::vector<Detection> Yolo11Detector::postprocess(
   class_ids_buf_.clear();
   indices_buf_.clear();
 
-  // Pre-NMS filtering: dynamically bounded by (output_channels - 4) for COCO 80-cls or 1-cls models.
-  for (size_t i = 0; i < stride; ++i) {
-    float best_score = -1.0f;
-    int best_cls = -1;
-    for (int cid : active_classes_) {
-      if (cid < 0 || cid >= num_classes) {
-        continue;
+  auto pushCandidate = [&](size_t i, int best_cls, float best_score) {
+      const cv::Rect box = unletterboxRect(
+        row_cx[i], row_cy[i], row_w[i], row_h[i], frame_w, frame_h, lb);
+      if (box.width <= 0 || box.height <= 0) {
+        return;
       }
-      const float score = output[static_cast<size_t>(4 + cid) * stride + i];
-      if (score > best_score) {
-        best_score = score;
-        best_cls = cid;
+      const int offset = best_cls * kNmsClassOffset;
+      boxes_buf_.push_back(box);
+      nms_boxes_buf_.emplace_back(box.x + offset, box.y + offset, box.width, box.height);
+      scores_buf_.push_back(best_score);
+      class_ids_buf_.push_back(best_cls);
+    };
+
+  // Fast contiguous scan for 1-class models (e.g. custom 'person' model).
+  if (active_classes_.size() == 1U) {
+    const int cid = active_classes_[0];
+    const float * __restrict cls_row = output + static_cast<size_t>(4 + cid) * stride;
+    for (size_t i = 0; i < stride; ++i) {
+      const float score = cls_row[i];
+      if (score >= thresh) {
+        pushCandidate(i, cid, score);
       }
     }
-    if (best_cls < 0 || best_score < cfg_.conf_thresh) {
-      continue;
+  } else {
+    for (size_t i = 0; i < stride; ++i) {
+      float best_score = -1.0f;
+      int best_cls = -1;
+      for (int cid : active_classes_) {
+        const float score = output[static_cast<size_t>(4 + cid) * stride + i];
+        if (score >= thresh && score > best_score) {
+          best_score = score;
+          best_cls = cid;
+        }
+      }
+      if (best_cls >= 0) {
+        pushCandidate(i, best_cls, best_score);
+      }
     }
-
-    const float cx = row_cx[i];
-    const float cy = row_cy[i];
-    const float bw = row_w[i];
-    const float bh = row_h[i];
-
-    // Inverse letterbox + clamp to [0, frame_w] x [0, frame_h].
-    const int x1 = std::clamp(
-      static_cast<int>(std::round((cx - 0.5f * bw - pad_xf) * inv_scale)), 0, frame_w);
-    const int y1 = std::clamp(
-      static_cast<int>(std::round((cy - 0.5f * bh - pad_yf) * inv_scale)), 0, frame_h);
-    const int x2 = std::clamp(
-      static_cast<int>(std::round((cx + 0.5f * bw - pad_xf) * inv_scale)), 0, frame_w);
-    const int y2 = std::clamp(
-      static_cast<int>(std::round((cy + 0.5f * bh - pad_yf) * inv_scale)), 0, frame_h);
-
-    if (x2 <= x1 || y2 <= y1) {
-      continue;
-    }
-
-    const int w = x2 - x1;
-    const int h = y2 - y1;
-    const int offset = best_cls * kNmsClassOffset;
-    boxes_buf_.emplace_back(x1, y1, w, h);
-    nms_boxes_buf_.emplace_back(x1 + offset, y1 + offset, w, h);
-    scores_buf_.push_back(best_score);
-    class_ids_buf_.push_back(best_cls);
   }
 
   if (boxes_buf_.empty()) {
-    return results;
+    return;
   }
 
   cv::dnn::NMSBoxes(nms_boxes_buf_, scores_buf_, cfg_.conf_thresh, cfg_.iou_thresh, indices_buf_);
@@ -854,25 +923,20 @@ std::vector<Detection> Yolo11Detector::postprocess(
     const size_t u = static_cast<size_t>(idx);
     const int cid = class_ids_buf_[u];
     const cv::Rect & r = boxes_buf_[u];
-    const int x1 = r.x;
-    const int y1 = r.y;
-    const int x2 = r.x + r.width;
-    const int y2 = r.y + r.height;
     results.push_back({
         cid,
         classLabel(cid),
         scores_buf_[u],
-        x1,
-        y1,
-        x2,
-        y2,
-        x1 + r.width / 2,
-        y1 + r.height / 2,
+        r.x,
+        r.y,
+        r.x + r.width,
+        r.y + r.height,
+        r.x + r.width / 2,
+        r.y + r.height / 2,
         r.width,
         r.height
     });
   }
-  return results;
 }
 
 std::vector<Detection> Yolo11Detector::detect(const cv::Mat & bgr_frame, double & infer_ms)
@@ -882,14 +946,15 @@ std::vector<Detection> Yolo11Detector::detect(const cv::Mat & bgr_frame, double 
     return {};
   }
 
-  const auto lb = preprocess(bgr_frame);
+  float * in_ptr = backend_->hostInputBuffer() ? backend_->hostInputBuffer() : input_nchw_.data();
+  const LetterboxMeta lb = preprocess(bgr_frame, in_ptr);
 
+  const float * out_ptr = nullptr;
   int out_rows = 0;
   int out_cols = 0;
   std::string err_msg;
   const auto t0 = std::chrono::steady_clock::now();
-  const bool ok = backend_->infer(
-    input_nchw_.data(), cfg_.imgsz, output_buf_, out_rows, out_cols, err_msg);
+  const bool ok = backend_->infer(in_ptr, net_w_, net_h_, out_ptr, out_rows, out_cols, err_msg);
   const auto t1 = std::chrono::steady_clock::now();
   infer_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -897,9 +962,9 @@ std::vector<Detection> Yolo11Detector::detect(const cv::Mat & bgr_frame, double 
     return {};
   }
 
-  return postprocess(
-    output_buf_.data(), output_buf_.size(), out_rows, out_cols,
-    bgr_frame.cols, bgr_frame.rows, lb);
+  postprocess(
+    out_ptr, out_rows, out_cols, bgr_frame.cols, bgr_frame.rows, lb, detections_buf_);
+  return detections_buf_;
 }
 
-}  // namespace patrol_perception
+}  // namespace patrol_vision

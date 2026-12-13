@@ -29,7 +29,7 @@ usage() {
 Usage: $(basename "$0") <check|perf|build|clean|COMMAND...>
 
 Commands:
-  check             Verifikasi ZED 2 USB 3.0 SuperSpeed (2b03:f780 / 2b03:f781), ruang disk, & nvpmodel
+  check             Verifikasi ZED 2i/2 USB 3.0 SuperSpeed (2b03:f880 / 2b03:f780), ruang disk, & nvpmodel
   perf              (Jetson) Aktifkan mode daya penuh MAXN (nvpmodel -m 0 + jetson_clocks)
   build             Build image ZED Docker hemat eMMC ($IMAGE) + zed-ros2-wrapper ($ZED_WRAPPER_TAG)
   clean             Bersihkan Docker build cache & dangling layers (hemat eMMC 28 GB)
@@ -39,7 +39,7 @@ Examples:
   $(basename "$0") check
   $(basename "$0") build
   $(basename "$0") colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
-  $(basename "$0") ros2 launch patrol_perception perception_zed2.launch.py
+  $(basename "$0") ros2 launch patrol_vision perception_zed2.launch.py
 EOF
 }
 
@@ -137,26 +137,26 @@ build_docker_run_args() {
 }
 
 cmd_check() {
-  echo "=== [ZED 2 USB 3.0 Check] (arch=$ARCH) ==="
+  echo "=== [ZED 2i / ZED 2 USB 3.0 Check] (arch=$ARCH) ==="
   if ! command -v lsusb >/dev/null 2>&1; then
     echo "[WARN] 'lsusb' tidak terpasang (pasang dengan: sudo apt install usbutils)"
   else
-    if lsusb | grep -qi "2b03:f780"; then
+    if lsusb | grep -qiE "2b03:(f780|f880)"; then
       local zed_bus
-      zed_bus="$(lsusb | grep -i '2b03:f780' | awk '{printf "%02d", $2+0; exit}')"
-      echo "[OK] ZED 2 Video Stereo terdeteksi (2b03:f780, Bus ${zed_bus})"
+      zed_bus="$(lsusb | grep -iE '2b03:(f780|f880)' | awk '{printf "%02d", $2+0; exit}')"
+      echo "[OK] ZED 2i/2 Video Stereo terdeteksi (Bus ${zed_bus})"
       if lsusb -t | awk -v b="Bus ${zed_bus}." '$0 ~ b {f=1} f && /uvcvideo/ {print; exit}' | grep -qE "5000M|10000M"; then
         echo "[OK] Link USB 3.0 SuperSpeed aktif (5000M/10000M)"
       else
-        echo "[WARN] ZED 2 tidak berjalan di 5000M/10000M SuperSpeed! Cek port/kabel USB 3.0."
+        echo "[WARN] ZED 2i/2 tidak berjalan di 5000M/10000M SuperSpeed! Cek port/kabel USB 3.0."
       fi
     else
-      echo "[FAIL] ZED 2 Video Stereo (2b03:f780) TIDAK terdeteksi! Cek kabel USB 3.0."
+      echo "[FAIL] ZED 2i/2 Video Stereo (2b03:f880 / 2b03:f780) TIDAK terdeteksi! Cek kabel USB 3.0."
     fi
-    if lsusb | grep -qi "2b03:f781"; then
-      echo "[OK] ZED 2 IMU/HID terdeteksi (2b03:f781)"
+    if lsusb | grep -qiE "2b03:(f781|f881)"; then
+      echo "[OK] ZED 2i/2 IMU/HID terdeteksi"
     else
-      echo "[WARN] ZED 2 IMU (2b03:f781) tidak terdeteksi."
+      echo "[WARN] ZED 2i/2 IMU (2b03:f881 / 2b03:f781) tidak terdeteksi."
     fi
     echo "--- Topologi USB SuperSpeed (target: 5000M / 10000M pada Bus USB 3.0) ---"
     lsusb -t | grep -iE "Bus [0-9]+|uvcvideo|5000M|10000M" || true

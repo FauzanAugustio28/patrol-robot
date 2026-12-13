@@ -10,7 +10,7 @@
 
 #include <opencv2/core.hpp>
 
-namespace patrol_perception
+namespace patrol_vision
 {
 
 struct DepthFusionConfig
@@ -211,4 +211,4 @@ inline ObstacleSummary evaluateObstacleZone(
   return summary;
 }
 
-}  // namespace patrol_perception
+}  // namespace patrol_vision

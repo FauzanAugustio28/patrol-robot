@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10)
-project(patrol_perception)
+project(patrol_vision)
 
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
@@ -95,7 +95,7 @@ if(ORT_INCLUDE_DIR AND ORT_LIB)
 endif()
 
 message(STATUS
-  "[patrol_perception] Arch=${CMAKE_SYSTEM_PROCESSOR} | Backends: TRT=${PATROL_HAS_TRT}, ORT=${PATROL_HAS_ORT}, OpenCV_DNN=ON")
+  "[patrol_vision] Arch=${CMAKE_SYSTEM_PROCESSOR} | Backends: TRT=${PATROL_HAS_TRT}, ORT=${PATROL_HAS_ORT}, OpenCV_DNN=ON")
 
 add_library(yolo_detector_component SHARED
   src/yolo11_engine.cpp
@@ -141,7 +141,7 @@ set_target_properties(yolo_detector_component PROPERTIES
 )
 
 rclcpp_components_register_node(yolo_detector_component
-  PLUGIN "patrol_perception::YoloDetectorNode"
+  PLUGIN "patrol_vision::YoloDetectorNode"
   EXECUTABLE yolo_detector_node
 )
 

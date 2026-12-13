@@ -163,7 +163,7 @@ Runtime ROS 2 Humble di Jetson berjalan di dalam kontainer minimal `patrol-ros2:
    echo "$DISPLAY"           # pastikan terisi (mis. :0 atau :1001)
    xhost +local:docker
    ```
-   > **Catatan Arsitektur Repo:** Image `patrol-ros2:humble` (`docker/Dockerfile`) menggunakan `ros:humble-ros-base` tanpa paket `rviz2`/`rqt` untuk menghemat eMMC (~20 GB), sementara `./scripts/run_docker.sh` otomatis meneruskan `DISPLAY` dan `/tmp/.X11-unix` saat sesi desktop aktif (misalnya untuk `show_gui:=true` pada `patrol_perception`). Untuk membuka `rviz2` / `rqt_graph` di layar NoMachine, lihat **Bagian 5D**.
+   > **Catatan Arsitektur Repo:** Image `patrol-ros2:humble` (`docker/Dockerfile`) menggunakan `ros:humble-ros-base` tanpa paket `rviz2`/`rqt` untuk menghemat eMMC (~20 GB), sementara `./scripts/run_docker.sh` otomatis meneruskan `DISPLAY` dan `/tmp/.X11-unix` saat sesi desktop aktif (misalnya untuk `show_gui:=true` pada `patrol_vision`). Untuk membuka `rviz2` / `rqt_graph` di layar NoMachine, lihat **Bagian 5D**.
 
 ### C. Build, Launch, dan Verifikasi Cepat `patrol_ws`
 

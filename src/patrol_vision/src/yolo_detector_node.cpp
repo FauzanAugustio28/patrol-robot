@@ -1,7 +1,8 @@
 // Copyright 2026 Patrol Robot Workspace
-// Composable ROS 2 C++17 YOLOv11s object detector (USB UVC, ZED 2 stereo/depth, ROS Image topics).
+// Composable ROS 2 C++17 YOLOv11s object detector (ZED 2i/2 zero-copy RGB+Depth & USB UVC V4L2).
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -38,10 +39,10 @@
 #include "std_msgs/msg/float32.hpp"
 #include "std_msgs/msg/string.hpp"
 
-#include "patrol_perception/depth_fusion.hpp"
-#include "patrol_perception/yolo11_engine.hpp"
+#include "patrol_vision/depth_fusion.hpp"
+#include "patrol_vision/yolo11_engine.hpp"
 
-namespace patrol_perception
+namespace patrol_vision
 {
 namespace
 {
@@ -72,19 +73,63 @@ cv::Scalar classColor(int class_id) noexcept
   }
 }
 
-std::string resolveAutoModelPath()
+// Searches ./models and parent workspace directories without hardcoded user paths.
+std::filesystem::path locateModelsDir()
 {
   namespace fs = std::filesystem;
-  if (Yolo11Detector::hasTensorRtSupport() &&
-    fs::exists("models/yolo11s_fp16.engine"))
-  {
-    return "models/yolo11s_fp16.engine";
+  std::error_code ec;
+  fs::path cur = fs::current_path(ec);
+  for (int depth = 0; !ec && !cur.empty() && depth < 5; ++depth) {
+    const fs::path candidate = cur / "models";
+    if (fs::is_directory(candidate, ec)) {
+      return (depth == 0) ? fs::path("models") : candidate;
+    }
+    const fs::path parent = cur.parent_path();
+    if (parent == cur) {break;}
+    cur = parent;
   }
-  if (fs::exists("models/yolo11s.onnx")) {
-    return "models/yolo11s.onnx";
+  return fs::path("models");
+}
+
+std::string resolveAutoModelPath(std::string & fallback_note)
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path models_dir = locateModelsDir();
+
+  constexpr std::array<const char *, 3> kEngineCandidates = {
+    "yolo11s_640x384_fp16.engine",
+    "yolo11s_fp16.engine",
+    "yolo11s.engine"
+  };
+  constexpr std::array<const char *, 2> kOnnxCandidates = {
+    "yolo11s_640x384.onnx",
+    "yolo11s.onnx"
+  };
+
+  if (Yolo11Detector::hasTensorRtSupport()) {
+    for (const char * name : kEngineCandidates) {
+      const fs::path p = models_dir / name;
+      if (fs::exists(p, ec)) {
+        return p.string();
+      }
+    }
   }
-  return Yolo11Detector::hasTensorRtSupport() ?
-         "models/yolo11s_fp16.engine" : "models/yolo11s.onnx";
+
+  for (const char * name : kOnnxCandidates) {
+    const fs::path p = models_dir / name;
+    if (fs::exists(p, ec)) {
+      if (Yolo11Detector::hasTensorRtSupport()) {
+        fallback_note = "TensorRT tersedia tetapi file .engine FP16 belum ada di " +
+          models_dir.string() + " (jalankan './scripts/export_yolo11s.sh engine'); fallback ke " +
+          p.string();
+      }
+      return p.string();
+    }
+  }
+
+  return (models_dir / (Yolo11Detector::hasTensorRtSupport() ?
+         "yolo11s_640x384_fp16.engine" : "yolo11s_640x384.onnx")).string();
 }
 
 struct CaptureSpec
@@ -159,11 +204,9 @@ public:
     }
 
     stream_info_ = formatStreamInfo();
+    running_.store(true);
     if (is_live_) {
-      running_.store(true);
       grab_thread_ = std::thread(&DirectCameraReader::grabLoop, this);
-    } else {
-      running_.store(true);
     }
     return true;
   }
@@ -353,7 +396,13 @@ public:
     EngineConfig cfg;
     cfg.model_path = declare_parameter<std::string>("model_path", "");
     cfg.backend = declare_parameter<std::string>("backend", "auto");
-    cfg.imgsz = declare_parameter<int>("imgsz", 640);
+    cfg.input_width = declare_parameter<int>("input_width", 640);
+    cfg.input_height = declare_parameter<int>("input_height", 384);
+    const int legacy_imgsz = declare_parameter<int>("imgsz", 0);
+    if (legacy_imgsz > 0) {
+      cfg.input_width = legacy_imgsz;
+      cfg.input_height = legacy_imgsz;
+    }
     cfg.conf_thresh = static_cast<float>(declare_parameter<double>("conf_thresh", 0.45));
     cfg.iou_thresh = static_cast<float>(declare_parameter<double>("iou_thresh", 0.45));
     cfg.num_threads = declare_parameter<int>("num_threads", 0);
@@ -366,7 +415,7 @@ public:
       cfg.target_classes.push_back(static_cast<int>(cid));
     }
 
-    max_fps_ = declare_parameter<double>("max_fps", 15.0);
+    max_fps_ = declare_parameter<double>("max_fps", 30.0);
     use_direct_camera_ = declare_parameter<bool>("use_direct_camera", true);
     camera_source_ = declare_parameter<std::string>("camera_source", "0");
     capture_spec_.width = declare_parameter<int>("camera_width", 640);
@@ -401,10 +450,12 @@ public:
     obstacle_dists_buf_.reserve(32);
 
     if (max_fps_ <= 0.0) {
-      RCLCPP_WARN(get_logger(), "max_fps <= 0 tidak valid; menggunakan default 15.0 Hz");
-      max_fps_ = 15.0;
+      RCLCPP_WARN(get_logger(), "max_fps <= 0 tidak valid; menggunakan default 30.0 Hz");
+      max_fps_ = 30.0;
     }
     min_frame_interval_ = std::chrono::duration<double>(1.0 / max_fps_);
+    // 10% jitter margin prevents 30 Hz camera callback jitter from dropping every 2nd frame to 15 Hz.
+    topic_throttle_interval_ = std::chrono::duration<double>(0.90 / max_fps_);
 
     // Headless guard: never crash over SSH when $DISPLAY is unset.
     const char * display = std::getenv("DISPLAY");
@@ -415,15 +466,38 @@ public:
       show_gui_ = false;
     }
 
+    std::string resolve_fallback;
     if (cfg.model_path.empty()) {
-      cfg.model_path = resolveAutoModelPath();
+      cfg.model_path = resolveAutoModelPath(resolve_fallback);
     }
 
     detector_ = std::make_unique<Yolo11Detector>(cfg);
+    detector_->appendFallbackReason(resolve_fallback);
     std::string err_msg;
     if (!detector_->initialize(err_msg)) {
       RCLCPP_FATAL(get_logger(), "Inisialisasi YOLOv11s gagal: %s", err_msg.c_str());
       throw std::runtime_error(err_msg);
+    }
+
+    // Prune out-of-range COCO obstacle class IDs and explicitly warn on single-class models.
+    for (auto it = obstacle_classes_.begin(); it != obstacle_classes_.end(); ) {
+      if (*it < 0 || *it >= detector_->numClasses()) {
+        it = obstacle_classes_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (depth_enabled_ && detector_->numClasses() == 1) {
+      RCLCPP_WARN(
+        get_logger(),
+        "Model aktif hanya memiliki 1 kelas ('%s'): /perception/obstacle_speed_scale HANYA "
+        "merespons deteksi '%s' dan TIDAK mendeteksi rintangan statis/non-manusia.",
+        Yolo11Detector::classLabel(0).c_str(), Yolo11Detector::classLabel(0).c_str());
+    }
+
+    if (!detector_->fallbackReason().empty()) {
+      RCLCPP_WARN(get_logger(), "Catatan runtime/fallback: %s",
+          detector_->fallbackReason().c_str());
     }
 
     det_pub_ = create_publisher<std_msgs::msg::String>("/perception/detections_json", 10);
@@ -459,12 +533,15 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "YOLOv11s Ready | Backend=%s | Model=%s | Classes=%d | Mode=%s (%s) | Depth=%s | "
-      "MaxFPS=%.1f | IntraProcess=%s | Compiled=[%s]",
-      detector_->backendName().c_str(), cfg.model_path.c_str(), detector_->numClasses(),
+      "YOLOv11s Ready | Backend=%s | Model=%s | Input=%dx%d | Output=[1, %d, %d] (%d cls) | "
+      "Mode=%s (%s) | Depth=%s | MaxFPS=%.1f | IntraProcess=%s | Fallback=%s | Compiled=[%s]",
+      detector_->backendName().c_str(), cfg.model_path.c_str(),
+      detector_->inputWidth(), detector_->inputHeight(),
+      4 + detector_->numClasses(), detector_->numProposals(), detector_->numClasses(),
       use_direct_camera_ ? "DIRECT_CAMERA" : "ROS_TOPIC",
       source_desc.c_str(), depth_enabled_ ? "ON" : "OFF", max_fps_,
       options.use_intra_process_comms() ? "ON" : "OFF",
+      detector_->fallbackReason().empty() ? "NONE" : "ACTIVE",
       Yolo11Detector::compiledBackendsSummary().c_str());
   }
 
@@ -510,8 +587,8 @@ private:
   void onImageMsg(const sensor_msgs::msg::Image::ConstSharedPtr & msg)
   {
     const auto now_steady = std::chrono::steady_clock::now();
-    if (has_last_frame_ && (now_steady - last_frame_time_) < min_frame_interval_) {
-      return;  // Rate throttle before cv_bridge conversion & inference
+    if (has_last_frame_ && (now_steady - last_frame_time_) < topic_throttle_interval_) {
+      return;
     }
 
     cv_bridge::CvImageConstPtr cv_ptr;
@@ -551,7 +628,7 @@ private:
     if (raw_frame.empty()) {
       return;
     }
-    // Zero-copy left-lens ROI view when using raw ZED 2 side-by-side stereo UVC stream.
+    // Zero-copy left-lens ROI view when using raw ZED side-by-side stereo UVC stream.
     const cv::Mat frame = (stereo_left_ && raw_frame.cols >= 2) ?
       raw_frame(cv::Rect(0, 0, raw_frame.cols / 2, raw_frame.rows)) : raw_frame;
 
@@ -632,17 +709,20 @@ private:
     if (depth_enabled_) {
       RCLCPP_INFO_THROTTLE(
         get_logger(), *get_clock(), 1000,
-        "%.1f FPS | %.1f ms | %s | %s | obs=%s (scale=%.2f)",
-        ema_fps_, infer_ms, backend.c_str(), summary.c_str(),
-        obstacleActionName(obstacle.action), obstacle.speed_scale);
+        "%.1f FPS | %.1f ms | %s (%dx%d) | %s | obs=%s (scale=%.2f)",
+        ema_fps_, infer_ms, backend.c_str(),
+        detector_->inputWidth(), detector_->inputHeight(),
+        summary.c_str(), obstacleActionName(obstacle.action), obstacle.speed_scale);
     } else {
       RCLCPP_INFO_THROTTLE(
         get_logger(), *get_clock(), 1000,
-        "%.1f FPS | %.1f ms | %s | %s",
-        ema_fps_, infer_ms, backend.c_str(), summary.c_str());
+        "%.1f FPS | %.1f ms | %s (%dx%d) | %s",
+        ema_fps_, infer_ms, backend.c_str(),
+        detector_->inputWidth(), detector_->inputHeight(),
+        summary.c_str());
     }
 
-    // Lazy visualization: draw and publish debug image only when requested.
+    // Lazy visualization: draw and publish debug image only when subscribed or local GUI active.
     const bool need_debug_pub = debug_pub_->get_subscription_count() > 0;
     if (!need_debug_pub && !show_gui_) {
       return;
@@ -688,7 +768,7 @@ private:
       debug_pub_->publish(std::move(img_msg));
     }
     if (show_gui_) {
-      cv::imshow("YOLOv11s Patrol Perception", vis);
+      cv::imshow("YOLOv11s Patrol Vision", vis);
       const int key = cv::waitKey(1) & 0xFF;
       if (key == 'q' || key == 27) {
         rclcpp::shutdown();
@@ -699,8 +779,9 @@ private:
   std::unique_ptr<Yolo11Detector> detector_;
   DirectCameraReader camera_;
 
-  double max_fps_ = 15.0;
-  std::chrono::duration<double> min_frame_interval_{1.0 / 15.0};
+  double max_fps_ = 30.0;
+  std::chrono::duration<double> min_frame_interval_{1.0 / 30.0};
+  std::chrono::duration<double> topic_throttle_interval_{0.90 / 30.0};
   bool use_direct_camera_ = true;
   std::string camera_source_;
   CaptureSpec capture_spec_{};
@@ -736,6 +817,6 @@ private:
   rclcpp::TimerBase::SharedPtr timer_;
 };
 
-}  // namespace patrol_perception
+}  // namespace patrol_vision
 
-RCLCPP_COMPONENTS_REGISTER_NODE(patrol_perception::YoloDetectorNode)
+RCLCPP_COMPONENTS_REGISTER_NODE(patrol_vision::YoloDetectorNode)

@@ -26,18 +26,20 @@ def _setup_zed2_pipeline(context, *args, **kwargs):
         depth_mode = 'NEURAL_LIGHT' if depth_enabled_str == 'true' else 'NONE'
 
     zed_override_yaml = os.path.join(
-        get_package_share_directory('patrol_perception'),
+        get_package_share_directory('patrol_vision'),
         'config',
         'zed2_patrol.yaml',
     )
 
     yolo_component = ComposableNode(
-        package='patrol_perception',
-        plugin='patrol_perception::YoloDetectorNode',
+        package='patrol_vision',
+        plugin='patrol_vision::YoloDetectorNode',
         name='yolo_detector_node',
         parameters=[{
             'model_path': LaunchConfiguration('model_path'),
             'backend': LaunchConfiguration('backend'),
+            'input_width': p('input_width', int),
+            'input_height': p('input_height', int),
             'imgsz': p('imgsz', int),
             'conf_thresh': p('conf_thresh', float),
             'iou_thresh': p('iou_thresh', float),
@@ -116,17 +118,25 @@ def generate_launch_description():
 
     args = [
         arg('launch_zed', 'true', 'Jalankan zed_wrapper + YOLOv11s satu container (zero-copy)'),
-        arg('camera_model', 'zed2', 'Model kamera Stereolabs (zed2, zed2i, zed)'),
+        arg('camera_model', 'zed2i', 'Model kamera Stereolabs (zed2i, zed2, zed)'),
         arg('camera_name', 'zed', 'Namespace kamera ZED'),
         arg('node_name', 'zed_node', 'Nama node komponen ZED'),
         arg('container_name', 'zed_container', 'Nama component container bersama'),
         arg('depth_mode', '', 'Override ZED SDK 5.2 depth_mode (kosong=NEURAL_LIGHT / NONE)'),
         arg('model_path', '', 'Path model (.engine/.onnx); kosong = deteksi otomatis'),
         arg('backend', 'auto', 'Backend inferensi: auto, tensorrt, onnxruntime, atau opencv'),
-        arg('imgsz', '640', 'Ukuran input inferensi YOLOv11s (kelipatan 32)'),
+        arg('input_width', '640', 'Lebar input YOLOv11s (640 cocok dengan ZED 640x360)'),
+        arg(
+            'input_height', '384',
+            'Tinggi input YOLOv11s (384 utk 16:9; otomatis dari model statis)',
+        ),
+        arg(
+            'imgsz', '0',
+            'Override persegi legacy (jika > 0, set input_width = input_height = imgsz)',
+        ),
         arg('conf_thresh', '0.45', 'Ambang confidence deteksi (0.0..1.0)'),
         arg('iou_thresh', '0.45', 'Ambang IoU untuk NMS (0.0..1.0)'),
-        arg('max_fps', '15.0', 'Batas FPS maksimum untuk menjaga headroom GPU/CPU'),
+        arg('max_fps', '30.0', 'Batas FPS maksimum inferensi (default 30.0 Hz)'),
         arg(
             'image_topic', '/zed/zed_node/rgb/color/rect/image',
             'Topik RGB rectified ZED SDK 5.2 (v5.2.2)',
@@ -141,7 +151,7 @@ def generate_launch_description():
             'Topik CameraInfo RGB ZED SDK 5.2',
         ),
         arg('depth_roi_ratio', '0.30', 'Rasio ROI tengah bbox untuk median depth'),
-        arg('obstacle_stop_dist_m', '1.2', 'Ambang jarak STOP obstacle (meter)'),
+        arg('obstacle_stop_dist_m', '1.2', 'Ambang jarak STOP obstacle terdeteksi (meter)'),
         arg('obstacle_slow_dist_m', '3.0', 'Ambang jarak mulai melambat / SLOW (meter)'),
         arg('show_gui', 'false', 'Tampilkan jendela OpenCV (otomatis nonaktif jika headless)'),
     ]

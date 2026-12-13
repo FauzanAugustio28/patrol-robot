@@ -1,14 +1,14 @@
-# Lean Stereolabs ZED 2 override profile for Patrol Robot (Jetson AGX Xavier & Laptop).
+# Lean Stereolabs ZED 2i / ZED 2 override profile for Patrol Robot (Jetson AGX Xavier & Laptop).
 # Designed for zed-ros2-wrapper v5.2+ (ZED SDK 5.2):
-#   - Grabs HD720 @ 30 FPS, downscales 2x -> 640x360 (exact YOLOv11s imgsz=640 width, 4x fewer px)
+#   - Grabs HD720 @ 30 FPS, downscales 2x -> 640x360 (matches 16:9 YOLOv11s 640x384 input with 12px pad)
 #   - Enables 24-bit BGR8 output (SDK >= 5.1) -> zero-copy cv_bridge::toCvShare + 25% less bandwidth
-#   - Uses NEURAL_LIGHT depth (fast on Xavier) without heavy point cloud / SLAM / built-in OD
+#   - Uses NEURAL_LIGHT depth (fast on Xavier Volta) without point cloud / SLAM / built-in OD
+#   - Omits general.camera_model so launch argument camera_model:={zed2i|zed2} is respected cleanly
 #   - Disables ZED TF broadcasting so patrol_integrator_node owns map->odom->base_link cleanly
 ---
 /**:
   ros__parameters:
     general:
-      camera_model: 'zed2'
       grab_resolution: 'HD720'
       grab_frame_rate: 30
       pub_resolution: 'CUSTOM'
