@@ -178,7 +178,7 @@ bool Net_PollCommand(CmdPacket *out)
         if (remBefore == 0U && remAfter == 0U && n == (int32_t)sizeof(CmdPacket)) {
             const CmdPacket *p = (const CmdPacket *)buf;
             if (p->magic0 == CMD_MAGIC0 && p->magic1 == CMD_MAGIC1 &&
-                p->chk == proto_xor(p, sizeof(CmdPacket) - 1U)) {
+                p->crc16 == proto_crc16(p, sizeof(CmdPacket) - sizeof(uint16_t))) {
                 *out = *p;
                 got = true;
             }

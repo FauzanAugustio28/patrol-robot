@@ -64,6 +64,24 @@ static bool     g_holdActive   = false;
 static bool     g_impactActive = false;
 static uint32_t g_impactAt     = 0;
 
+/* ---------- Low-Level Integrator State ---------- */
+static constexpr float kPiF        = 3.14159265f;
+static constexpr float kRadToDegF  = 57.2957795f;
+static constexpr float kBattLsbV   = 0.2f;
+static constexpr uint16_t kMaxCnt  = 65535U;
+static bool     g_cmdEstop         = false;
+static bool     g_estopActive      = false;
+static bool     g_bumperPrev       = false;
+static bool     g_hasBumperEvt     = false;
+static uint32_t g_lastBumperMs     = 0;
+static bool     g_stallTiming      = false;
+static bool     g_stallActive      = false;
+static uint32_t g_stallStartMs     = 0;
+static uint16_t g_cntBumper        = 0;
+static uint16_t g_cntStall         = 0;
+static float    g_battFiltV        = 0.0f;
+static bool     g_battInit         = false;
+
 /* ---------- Mode, RPM, PID ---------- */
 static uint8_t  g_mode       = MODE_MANUAL;   /* selalu MANUAL saat menyala */
 static bool     g_r2Armed    = false;         /* R2 baru diterima setelah terlihat lepas */
@@ -124,6 +142,7 @@ static const float kKp[NUM_WHEEL] = PID_KP_LIST;
 static const float kKi[NUM_WHEEL] = PID_KI_LIST;
 static const float kFf[NUM_WHEEL] = PID_FF_LIST;
 
+#if HEADING_HOLD_ENABLE
 /* Koreksi arah dalam RPM: positif = sisi kanan lebih cepat dari kiri = belok kiri (CCW). */
 static float holdCorrRpm(float target)
 {
@@ -133,6 +152,9 @@ static float holdCorrRpm(float target)
     if (corr < -HEADING_MAX_RPM) { corr = -HEADING_MAX_RPM; }
     return corr;
 }
+#else
+static inline void unusedHoldState(void) { (void)g_mTarget; (void)&wrap180; }
+#endif
 
 /* Perintah manual (g_cmdV, g_cmdW) atau mode AUTO -> target RPM sisi kiri (tL) dan kanan (tR). Tanpa ramp. */
 static void computeTargets(float &tL, float &tR)
@@ -172,6 +194,9 @@ static void computeTargets(float &tL, float &tR)
     }
     tL = l * RPM_TARGET;
     tR = r * RPM_TARGET;
+#if !HEADING_HOLD_ENABLE
+    unusedHoldState();
+#endif
 
 #if HEADING_HOLD_ENABLE
     if (straight && g_imOk) {
@@ -280,13 +305,14 @@ static void modeUpdate(const CmdPacket &cmd)
         g_r2Armed = false;
     } else if (r2 && g_r2Armed) {
         g_r2Armed = false;
-        if (g_mode == MODE_MANUAL && g_imOk && !g_tilt && g_diag == 0) {
+        if (g_mode == MODE_MANUAL && (!IMU_ENABLE || g_imOk) && !g_tilt && g_diag == 0) {
             g_mode    = MODE_AUTO;
-            g_autoYaw = g_im.yawDeg;                 /* arah lurus = arah robot saat R2 ditekan */
+            g_autoYaw = g_imOk ? g_im.yawDeg : 0.0f; /* arah lurus = arah robot saat R2 ditekan */
         }
     }
 }
 
+#if IMU_ENABLE
 /* Pengaman: miring berlebihan -> stop + MANUAL; lonjakan percepatan -> tandai benturan (AUTO ikut berhenti) */
 static void imuSafety(uint32_t now)
 {
@@ -308,6 +334,151 @@ static void imuSafety(uint32_t now)
 #endif
     }
 }
+#endif
+
+/* ---------- Low-Level Integrator (status_bits, counters, motion, power, CRC-16) ---------- */
+static bool isHwPinActiveLow(bool enabled, GPIO_TypeDef *port, uint16_t pin)
+{
+    return enabled && (HAL_GPIO_ReadPin(port, pin) == GPIO_PIN_RESET);
+}
+
+static uint8_t readBattery0v2(void)
+{
+#if BATT_ADC_ENABLE
+    ADC1->SQR3 = BATT_ADC_CHANNEL;
+    ADC1->CR2 |= ADC_CR2_SWSTART;
+    uint32_t guard = 100000U;
+    while (((ADC1->SR & ADC_SR_EOC) == 0U) && (--guard > 0U)) { }
+    const uint16_t raw = (uint16_t)(ADC1->DR & 0x0FFFU);
+    const float vAdc = ((float)raw / 4095.0f) * (ACS_VREF_MV * 0.001f);
+    const float vBatt = vAdc * BATT_DIV_RATIO;
+    g_battFiltV = g_battInit ? (g_battFiltV + BATT_FILTER_ALPHA * (vBatt - g_battFiltV)) : vBatt;
+    g_battInit = true;
+    int32_t scaled = (int32_t)(g_battFiltV / kBattLsbV + 0.5f);
+    if (scaled < 0)   { scaled = 0; }
+    if (scaled > 255) { scaled = 255; }
+    return (uint8_t)scaled;
+#else
+    (void)g_battFiltV;
+    (void)g_battInit;
+    (void)kBattLsbV;
+    return 0U;
+#endif
+}
+
+static void updateLowLevelFaults(uint32_t now, int16_t pwmL, int16_t pwmR, float rpmL, float rpmR)
+{
+    if (g_impactActive && (now - g_impactAt) >= IMPACT_HOLD_MS) {
+        g_impactActive = false;
+    }
+    const bool hwBumper = isHwPinActiveLow(BUMPER_GPIO_ENABLE != 0, BUMPER_GPIO_PORT, BUMPER_GPIO_PIN);
+    const bool bumperNow = g_impactActive || hwBumper;
+    if (bumperNow && !g_bumperPrev &&
+        (!g_hasBumperEvt || (now - g_lastBumperMs) >= BUMPER_COOLDOWN_MS))
+    {
+        if (g_cntBumper < kMaxCnt) { g_cntBumper++; }
+        g_hasBumperEvt = true;
+        g_lastBumperMs = now;
+    }
+    g_bumperPrev = bumperNow;
+
+    const int32_t absPwmL = (pwmL < 0) ? -pwmL : pwmL;
+    const int32_t absPwmR = (pwmR < 0) ? -pwmR : pwmR;
+    const bool stalling = !g_estopActive &&
+        ((absPwmL >= STALL_PWM_THRESH && fabsf(rpmL) <= STALL_RPM_THRESH) ||
+         (absPwmR >= STALL_PWM_THRESH && fabsf(rpmR) <= STALL_RPM_THRESH));
+    if (stalling) {
+        if (!g_stallTiming) {
+            g_stallTiming = true;
+            g_stallStartMs = now;
+        } else if (!g_stallActive && (now - g_stallStartMs) >= STALL_HOLD_MS) {
+            g_stallActive = true;
+            if (g_cntStall < kMaxCnt) { g_cntStall++; }
+        }
+    } else {
+        g_stallTiming = false;
+        g_stallActive = false;
+    }
+}
+
+static void integrateLowLevelPacket(uint32_t now, bool linkUp, TelemPacket &t)
+{
+    t = {};
+    t.magic0  = TELEM_MAGIC0;
+    t.magic1  = TELEM_MAGIC1;
+    t.seq     = g_txSeq++;
+    t.tick_ms = now;
+    t.pwmL    = (int16_t)((g_pwm[FL] + g_pwm[RL]) / 2);
+    t.pwmR    = (int16_t)((g_pwm[FR] + g_pwm[RR]) / 2);
+    t.mode    = g_mode;
+
+    for (int i = 0; i < NUM_WHEEL; i++) {
+        t.enc[i]   = g_cnt[i];
+        t.rpm10[i] = scale16(g_rpm[i], 10.0f);
+    }
+
+    const float rpmL = 0.5f * (g_rpm[FL] + g_rpm[RL]);
+    const float rpmR = 0.5f * (g_rpm[FR] + g_rpm[RR]);
+    const float kRpmToMps = (2.0f * kPiF * WHEEL_RADIUS_M) / 60.0f;
+    const float vL = rpmL * kRpmToMps;
+    const float vR = rpmR * kRpmToMps;
+    const float vxMps = 0.5f * (vL + vR);
+    const float wzDps = g_imOk ? g_im.gz : (((vR - vL) / TRACK_WIDTH_M) * kRadToDegF);
+
+    t.vx_cms       = scale16(vxMps, 100.0f);
+    t.yaw_rate_dps = scale16(wzDps, 1.0f);
+    t.batt_0v2     = readBattery0v2();
+
+    updateLowLevelFaults(now, t.pwmL, t.pwmR, rpmL, rpmR);
+
+    if (g_acs.isReady()) {
+        t.flags |= TELEM_FLAG_ACS_OK;
+        t.acs_cA[0] = g_acs.centiAmps(0);
+        t.acs_cA[1] = g_acs.centiAmps(1);
+    }
+
+    if (g_imOk) {
+        t.flags |= TELEM_FLAG_IMU_OK;
+        const uint16_t hd = (uint16_t)(g_im.headingDeg * 100.0f + 0.5f);
+        t.heading_cdeg = (hd >= 36000U) ? 0U : hd;
+        t.gz_dps10     = scale16(g_im.gz,       10.0f);
+        t.ax_cmps2     = scale16(g_im.ax,      100.0f);
+        t.ay_cmps2     = scale16(g_im.ay,      100.0f);
+        t.roll_cdeg    = scale16(g_im.rollDeg, 100.0f);
+        t.pitch_cdeg   = scale16(g_im.pitchDeg, 100.0f);
+    } else {
+        t.heading_cdeg = (uint16_t)g_imu.whoAmI();
+        t.gz_dps10     = (int16_t)g_imu.halError();
+        t.ax_cmps2     = (int16_t)g_imu.addr7();
+        t.ay_cmps2     = (int16_t)g_imu.errors();
+    }
+
+    if (g_tilt)       { t.flags |= TELEM_FLAG_TILT; }
+    if (g_bumperPrev) { t.flags |= TELEM_FLAG_IMPACT; }
+    if (g_holdActive) { t.flags |= TELEM_FLAG_HOLD; }
+    if (linkUp)       { t.flags |= TELEM_FLAG_LINK_UP; }
+    if (g_cmdActive)  { t.flags |= TELEM_FLAG_CMD_ACTIVE; }
+    if (g_diag != 0U) { t.flags |= TELEM_FLAG_DIAG; }
+
+    uint16_t status = 0U;
+    if (g_estopActive)              { status |= STATUS_ESTOP; }
+    if (g_bumperPrev)               { status |= STATUS_BUMPER; }
+    if (g_stallActive)              { status |= STATUS_STALL; }
+#if BATT_ADC_ENABLE
+    if (t.batt_0v2 > 0U) {
+        const float battV = (float)t.batt_0v2 * 0.2f;
+        if (battV <= BATT_LOW_V)      { status |= STATUS_BATT_LOW; }
+        if (battV <= BATT_CRITICAL_V) { status |= STATUS_BATT_CRITICAL; }
+    }
+#endif
+    if (!g_imOk)                    { status |= STATUS_IMU_FAULT; }
+    if (g_tilt || g_stallActive)    { status |= STATUS_MOTOR_FAULT; }
+
+    t.status_bits = status;
+    t.cnt_bumper  = g_cntBumper;
+    t.cnt_stall   = g_cntStall;
+    t.crc16       = proto_crc16(&t, sizeof(TelemPacket) - sizeof(uint16_t));
+}
 
 /* ====================== API untuk main.c ====================== */
 extern "C" void app_init(void)
@@ -319,7 +490,9 @@ extern "C" void app_init(void)
     g_enc[FR].initHw(&htim8, ENC_FR_INVERT);
     g_enc[RR].initSw(ENC_RR_A_GPIO_Port, ENC_RR_A_Pin, ENC_RR_B_Pin, ENC_RR_INVERT);
 
-    g_imu.begin();
+	#if IMU_ENABLE
+        g_imu.begin();
+    #endif
     g_netOk = Net_Init();
 
     g_drive.stopNow();
@@ -364,8 +537,18 @@ extern "C" void app_loop(void)
         g_everCmd   = true;
         g_cmdActive = true;
         g_linkDown  = false;
-        modeUpdate(cmd);
-        if (cmd.diag >= 1 && cmd.diag <= 8) {
+        g_cmdEstop  = (cmd.btn & BTN_ESTOP) != 0U;
+        if (g_cmdEstop) {
+            g_mode = MODE_MANUAL;
+            g_diag = 0;
+            g_cmdV = 0.0f;
+            g_cmdW = 0.0f;
+            g_drive.stopNow();
+            pidIdle();
+        } else {
+            modeUpdate(cmd);
+        }
+        if (!g_cmdEstop && cmd.diag >= 1 && cmd.diag <= 8) {
             /* Mode tes: pastikan keluar AUTO dan aktifkan hanya satu kanal PWM */
             g_mode = MODE_MANUAL;
             if (g_diag != cmd.diag) {
@@ -373,7 +556,7 @@ extern "C" void app_loop(void)
                 g_diag = cmd.diag;
                 g_motor[(cmd.diag - 1) / 2].testChannel(((cmd.diag - 1) % 2) == 0, DIAG_PWM);
             }
-        } else {
+        } else if (!g_cmdEstop) {
             if (g_diag != 0) {
                 g_diag = 0;
                 g_drive.stopNow();
@@ -396,97 +579,62 @@ extern "C" void app_loop(void)
         failsafeStop();
     }
 
-    /* --- IMU BNO08x: init/recovery non-blocking + kuras paket sensor + pengaman --- */
-    if (!g_imu.isReady() && !g_imu.isBusy() && (now - g_tImuRetry) >= 1000U) {
-        g_tImuRetry = now;
-        g_imu.beginStart();
-    }
-    if ((now - g_tImuPoll) >= IMU_POLL_MS) {
-        g_tImuPoll = now;
-        if (g_imu.isReady() || g_imu.isBusy()) {
-            g_imu.poll();
+	#if IMU_ENABLE
+        /* --- IMU BNO08x: init/recovery non-blocking + kuras paket sensor + pengaman --- */
+        if (!g_imu.isReady() && !g_imu.isBusy() && (now - g_tImuRetry) >= 1000U) {
+            g_tImuRetry = now;
+            g_imu.beginStart();
         }
-        if (g_imu.isReady()) {
-            g_imOk = g_imu.read(g_im);
-            imuSafety(now);
-        } else {
-            g_imOk = false;
-            g_tilt = false;
+        if ((now - g_tImuPoll) >= IMU_POLL_MS) {
+            g_tImuPoll = now;
+            if (g_imu.isReady() || g_imu.isBusy()) {
+                g_imu.poll();
+            }
+            if (g_imu.isReady()) {
+                g_imOk = g_imu.read(g_im);
+                imuSafety(now);
+            } else {
+                g_imOk = false;
+                g_tilt = false;
+            }
         }
-    }
-    if (g_mode == MODE_AUTO && !g_imOk) {            /* AUTO butuh IMU: hilang -> berhenti, kembali MANUAL */
+        if (g_mode == MODE_AUTO && !g_imOk) {            /* AUTO butuh IMU: hilang -> berhenti, kembali MANUAL */
+            g_mode = MODE_MANUAL;
+            g_drive.stopNow();
+        }
+    #else
+        g_imOk = false;
+        g_tilt = false;
+    #endif
+
+
+    const bool hwEstop = isHwPinActiveLow(ESTOP_GPIO_ENABLE != 0, ESTOP_GPIO_PORT, ESTOP_GPIO_PIN);
+    g_estopActive = g_cmdEstop || hwEstop;
+    if (g_estopActive) {
         g_mode = MODE_MANUAL;
         g_drive.stopNow();
     }
 
-    /* --- Ukur RPM 4 roda dan jalankan PID RPM (tiap PID_PERIOD_MS) --- */
+    /* --- Measure 4-wheel RPM and step RPM PID every PID_PERIOD_MS --- */
     if ((now - g_tPid) >= PID_PERIOD_MS) {
         float dtPid = (float)(now - g_tPid) * 0.001f;
         if (dtPid > 0.1f) { dtPid = 0.1f; }
         g_tPid = now;
         rpmUpdate(now);
-        if (g_cmdActive && g_diag == 0 && !g_tilt) { pidStep(dtPid); }
-        else                                       { pidIdle(); }
+        if (g_cmdActive && g_diag == 0 && !g_tilt && !g_estopActive) { pidStep(dtPid); }
+        else                                                         { pidIdle(); }
     }
 
-    /* --- Sensor arus ACS758 (PC2, PC3) --- */
+    /* --- Update ACS758 current sensor (PC2, PC3) --- */
     g_acs.update(now);
 
-    /* --- Telemetri ke PC (hanya jika PC aktif mengirim perintah) --- */
+    /* --- Periodic Low-Level Integrator telemetry packet to PC --- */
     if ((now - g_tTelem) >= TELEM_PERIOD_MS) {
         g_tTelem = now;
-
-        TelemPacket t = {};
-        t.magic0  = TELEM_MAGIC0;
-        t.magic1  = TELEM_MAGIC1;
-        t.seq     = g_txSeq++;
-        t.tick_ms = now;
-        t.pwmL    = (int16_t)((g_pwm[FL] + g_pwm[RL]) / 2);      /* rata-rata roda kiri  */
-        t.pwmR    = (int16_t)((g_pwm[FR] + g_pwm[RR]) / 2);      /* rata-rata roda kanan */
-        t.mode    = g_mode;
-
-        for (int i = 0; i < NUM_WHEEL; i++) {
-            t.enc[i]   = g_cnt[i];
-            t.rpm10[i] = clamp16((int32_t)(g_rpm[i] * 10.0f + (g_rpm[i] >= 0.0f ? 0.5f : -0.5f)), -32000, 32000);
-        }
-
-        if (g_acs.isReady()) {
-            t.flags |= TELEM_FLAG_ACS_OK;
-            t.acs_cA[0] = g_acs.centiAmps(0);
-            t.acs_cA[1] = g_acs.centiAmps(1);
-        }
-
-        if (g_imOk) {
-            const ImuData &im = g_im;
-            t.flags |= TELEM_FLAG_IMU_OK;
-            uint16_t hd = (uint16_t)(im.headingDeg * 100.0f + 0.5f);
-            t.heading_cdeg = (hd >= 36000U) ? 0U : hd;
-            t.gz_dps10     = scale16(im.gz,        10.0f);
-            t.ax_cmps2     = scale16(im.ax,       100.0f);
-            t.ay_cmps2     = scale16(im.ay,       100.0f);
-            t.roll_cdeg    = scale16(im.rollDeg,  100.0f);
-            t.pitch_cdeg   = scale16(im.pitchDeg, 100.0f);
-        } else {
-            /* IMU gagal: kolom IMU dipakai untuk info diagnosa (flag IMU_OK = 0) */
-            t.heading_cdeg = (uint16_t)g_imu.whoAmI();
-            t.gz_dps10     = (int16_t)g_imu.halError();
-            t.ax_cmps2     = (int16_t)g_imu.addr7();
-            t.ay_cmps2     = (int16_t)g_imu.errors();
-        }
-        if (g_tilt) { t.flags |= TELEM_FLAG_TILT; }
-        if (g_impactActive) {
-            if ((now - g_impactAt) < IMPACT_HOLD_MS) { t.flags |= TELEM_FLAG_IMPACT; }
-            else                                     { g_impactActive = false; }
-        }
-        if (g_holdActive) { t.flags |= TELEM_FLAG_HOLD; }
-
-        if (linkUp)      { t.flags |= TELEM_FLAG_LINK_UP; }
-        if (g_cmdActive) { t.flags |= TELEM_FLAG_CMD_ACTIVE; }
-        if (g_diag)      { t.flags |= TELEM_FLAG_DIAG; }
-        t.chk = proto_xor(&t, sizeof(TelemPacket) - 1U);
-
-        const bool pcAlive = g_everCmd && ((now - g_lastCmd) < 2000U);
-        if (linkUp && pcAlive) {
+        TelemPacket t;
+        integrateLowLevelPacket(now, linkUp, t);
+        (void)g_everCmd;
+        if (linkUp) {
             Net_SendTelemetry(&t);
         }
     }

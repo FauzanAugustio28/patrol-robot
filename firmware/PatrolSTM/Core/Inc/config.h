@@ -25,17 +25,17 @@
 #define DIAG_PWM                960
 
 /* ===================== TARGET RPM & PID RPM (4 roda) =====================*/
-#define RPM_TARGET              100.0f   /* RPM roda untuk manual dan auto */
+#define RPM_TARGET              80.0f   /* RPM roda untuk manual dan auto */
 #define MANUAL_FIXED_SPEED      1        /* 1 = input manual digerakkan -> sisi tercepat tepat RPM_TARGET (rasio belok dijaga)
                                           * 0 = proporsional (input penuh = RPM_TARGET) */
 #define MANUAL_DEADZONE         0.15f    /* gerak input manual (0..1) di bawah ini dianggap diam */
 #define AUTO_STOP_ON_IMPACT     1        /* 1 = benturan saat AUTO -> berhenti dan kembali MANUAL */
 #define PID_PERIOD_MS           20U
 #define RPM_WINDOW_SAMPLES      4U       /* jendela sampel encoder untuk perataan RPM */
-#define PID_KP_LIST             { 5.0f,  5.0f,  5.0f,  5.0f  }   /* PWM per RPM galat        (FL, RL, FR, RR) */
-#define PID_KI_LIST             { 10.0f, 10.0f, 10.0f, 10.0f }   /* PWM per (RPM x detik)    (FL, RL, FR, RR) */
-#define PID_FF_LIST             { 12.0f, 12.0f, 12.0f, 12.0f }   /* feedforward: PWM per RPM (FL, RL, FR, RR) */
-#define PID_OUT_MAX             2400     /* batas PWM keluaran PID*/
+#define PID_KP_LIST             { 3.0f,  6.0f,  4.0f,  6.0f  }   /* PWM per RPM galat        (FL, RL, FR, RR) */
+#define PID_KI_LIST             { 0.0f, 4.0f, 4.0f, 4.0f }   /* PWM per (RPM x detik)    (FL, RL, FR, RR) */
+#define PID_FF_LIST             { 14.0f, 8.0f, 8.0f, 8.0f }   /* feedforward: PWM per RPM (FL, RL, FR, RR) */
+#define PID_OUT_MAX             2400      /* batas PWM keluaran PID (maks 4080) */
 #define PID_I_MAX               1200.0f  /* batas kontribusi integrator (PWM), anti-windup */
 #define TUNE_WHEEL_MASK         0x0F     /* bit0 FL, bit1 RL, bit2 FR, bit3 RR*/
 
@@ -74,7 +74,8 @@
 #define ACS1_INVERT             0         /* set 1 jika arus maju terbaca negatif */
 #define ACS2_INVERT             0
 
-/* ===================== IMU / TELEMETRI ===================== */
+/* ===================== / TELEMETRI ===================== */
+#define IMU_ENABLE              0        /* 0 = nonaktif (tuning RPM), 1 = aktifkan BNO08x */
 #define IMU_I2C_ADDR_7BIT       0x4A     /* BNO08x: 0x4A (DI/SA0 LOW), 0x4B (HIGH) */
 #define IMU_POLL_MS             5U
 #define IMU_REPORT_US           20000UL
@@ -91,7 +92,7 @@
 #define HEADING_CLOCKWISE       1        /* 1 = heading kompas (searah jarum jam, 0 = utara); 0 = berlawanan */
 
 /* ===================== HEADING HOLD (jaga arah lurus pakai yaw gyro + gyro Z) =====================*/
-#define HEADING_HOLD_ENABLE     1
+#define HEADING_HOLD_ENABLE     0
 #define HEADING_SIGN            1.0f     /* ganti -1.0f jika koreksi malah memperbesar simpangan */
 #define HEADING_KP              1.0f     /* RPM per derajat error yaw */
 #define HEADING_KD              0.10f    /* RPM per dps kecepatan putar (peredam) */
@@ -104,5 +105,30 @@
 #define TILT_CLEAR_DEG          25.0f    /* kembali di bawah ini -> boleh jalan lagi (histeresis) */
 #define IMPACT_MPS2             8.0f     /* |a| bidang datar (X,Y) di atas ini dianggap benturan */
 #define IMPACT_HOLD_MS          1000U    /* flag benturan ditahan selama ini */
+
+
+/* ===================== LOW-LEVEL INTEGRATOR ===================== */
+#define WHEEL_RADIUS_M          0.05f    /* wheel radius (m) for vx_cms kinematics */
+#define TRACK_WIDTH_M           0.30f    /* wheel track width (m) for yaw_rate_dps */
+#define BUMPER_COOLDOWN_MS      1000U    /* minimum interval between cnt_bumper increments */
+#define STALL_PWM_THRESH        800      /* |PWM| threshold considered active drive */
+#define STALL_RPM_THRESH        3.0f     /* |RPM| threshold considered stalled under drive */
+#define STALL_HOLD_MS           500U     /* duration before latching STALL fault & cnt_stall */
+
+/* Optional battery divider on ADC1 (set BATT_ADC_ENABLE=1 when wired) */
+#define BATT_ADC_ENABLE         0
+#define BATT_ADC_CHANNEL        10U      /* PC0 = ADC1_IN10 */
+#define BATT_DIV_RATIO          11.0f    /* (R_top + R_bot) / R_bot */
+#define BATT_FILTER_ALPHA       0.10f
+#define BATT_LOW_V              21.6f
+#define BATT_CRITICAL_V         19.8f
+
+/* Optional active-low bumper & E-STOP GPIO inputs (set *_ENABLE=1 when wired) */
+#define BUMPER_GPIO_ENABLE      0
+#define BUMPER_GPIO_PORT        GPIOC
+#define BUMPER_GPIO_PIN         GPIO_PIN_0
+#define ESTOP_GPIO_ENABLE       0
+#define ESTOP_GPIO_PORT         GPIOC
+#define ESTOP_GPIO_PIN          GPIO_PIN_1
 
 #endif /* CONFIG_H */
