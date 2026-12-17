@@ -1,6 +1,32 @@
-# Patrol Robot (`patrol_ws`)
+# Patrol Robot (`patrol_ws`) — Politeknik Negeri Batam
 
-Workspace ROS 2 (C++17) dan firmware STM32F407VGTX (`PatrolSTM`) untuk robot patroli *differential-drive* 4 roda berbasis komunikasi UDP/Ethernet (W5500). Dirancang ringan dan lintas distro (**ROS 2 Humble** via Docker di Jetson AGX Xavier maupun **ROS 2 Humble/Jazzy** native/Docker di laptop).
+Workspace ROS 2 (C++17) dan firmware STM32F407VGT6 (`PatrolSTM`) untuk robot *security patrol* keliling kampus **Politeknik Negeri Batam** (*differential-drive* 4 roda, encoder PG45, IMU GY-BNO08x, GPS non-RTK, dan kamera Stereolabs ZED 2i). Dirancang ringan, modular, dan lintas distro (**ROS 2 Jazzy / Humble** native maupun Docker di **NVIDIA Jetson AGX Xavier** & Laptop).
+
+* **Dokumentasi Integrator & Format Paket Biner:** [docs/integrator.md](docs/integrator.md)
+* **Riwayat Perubahan:** [CHANGELOG.md](CHANGELOG.md)
+
+---
+
+## Quick Start (Untuk Pemula)
+
+```bash
+# 1. Build workspace ROS 2 (Ubuntu 24.04 Jazzy / Ubuntu 22.04 Humble)
+cd ~/patrol_ws
+source /opt/ros/jazzy/setup.bash          # ganti 'jazzy' -> 'humble' bila memakai ROS 2 Humble
+colcon build --symlink-install
+
+# 2. Jalankan unit test (CRC-16, kesamaan paket STM32<->PC, EKF, Joystick, FSM)
+colcon test --packages-select patrol_bridge patrol_vision && colcon test-result --verbose
+
+# 3. Jalankan hardware bridge + unified integrator
+source install/setup.bash
+ros2 launch patrol_bridge patrol.launch.py
+
+# 4. Pantau state tunggal integrator di terminal baru
+ros2 topic echo /integrator/state --once
+```
+
+*(Untuk build & flash firmware STM32F407 via STM32CubeIDE / `st-flash`, lihat **Bagian 4B.3** dan **Bagian 6C.4**.)*
 
 ---
 
@@ -10,14 +36,15 @@ Workspace ROS 2 (C++17) dan firmware STM32F407VGTX (`PatrolSTM`) untuk robot pat
 
 | Komponen | Spesifikasi / Nilai Default |
 | --- | --- |
-| Compute Runtime | NVIDIA Jetson AGX Xavier (L4T 35.4.1 / Ubuntu 20.04 `arm64`, Docker `ros:humble-ros-base`) |
-| Compute Dev (Laptop) | Linux Ubuntu 22.04 (ROS 2 Humble) atau 24.04 (ROS 2 Jazzy) native / Docker |
-| Kontroler Low-Level | STM32F407VGTX + Ethernet W5500 (SPI1), BTS7960 + 4x Encoder, IMU BNO08x (I2C2), ACS758 (ADC1) |
+| Compute Runtime | NVIDIA Jetson AGX Xavier (ROS 2 Jazzy / Humble, native atau Docker) |
+| Compute Dev (Laptop) | Linux Ubuntu 24.04 (ROS 2 Jazzy) atau 22.04 (ROS 2 Humble) native / Docker |
+| Kontroler Low-Level | STM32F407VGT6 + Ethernet W5500 (SPI1), 4x Motor PG45 + BTS7960 + Quadrature Encoder, IMU GY-BNO08x (I2C2), ACS758 (ADC1) |
+| Persepsi & Navigasi | Stereolabs ZED 2i (YOLOv11s RGB+Depth ROI), GPS Non-RTK (NMEA/UBX), Dual 2D EKF |
 | Kontrol Manual | Joystick Linux Wired USB & Wireless Bluetooth (`/dev/input/js*`, default `auto`, *hotplug* & *auto-reconnect*) |
-| Daya (Robot) | Baterai LiPo 6S via buck converter 19V |
+| Daya (Robot) | Baterai LiPo 6S via buck converter 19V (satuan telemetri `0,2 V/LSB`) |
 | IP Host (Jetson / Laptop) | `192.168.0.28/24` (`PC_IP` di `config.h`, `ipv4.never-default yes`) |
 | IP STM32 (W5500) | `192.168.0.50/24` (`NET_IP` di `config.h`, parameter `stm_ip`) |
-| Port & Paket UDP | Perintah `PC -> STM32`: UDP `5000` (`CmdPacket`, 10 byte); Telemetri `STM32 -> PC`: UDP `5001` (`TelemPacket`, 54 byte); little-endian + checksum XOR |
+| Port & Paket UDP | Perintah `PC -> STM32`: UDP `5000` (`CmdPacket`, **11 byte**); Telemetri `STM32 -> PC`: UDP `5001` (`TelemPacket`, **66 byte**); little-endian + **CRC-16/CCITT-FALSE** |
 
 ### Peta Kontrak Topik ROS 2, Service, & Argumen Launch
 
@@ -76,13 +103,13 @@ flowchart LR
     PERC["patrol_vision<br/>(ZED 2i/2 & USB UVC YOLOv11s)"] -.->|"/perception/detections_json"| INT
     BATT["BMS / ADC (opsional)"] -.->|"/low_level/battery_v"| INT
 
-    INT["patrol_integrator_node<br/>(Koordinator Pusat: Localization EKF +<br/>Perception + Joystick Arbiter + Health/FSM/Telemetry)"]
+    INT["patrol_integrator_node<br/>(Unified Integrator::integrate() @ 20 Hz:<br/>Pose EKF + Perception + Joystick Mux + Patrol FSM)"]
     BRIDGE["patrol_bridge_node<br/>(Murni Hardware I/O + Watchdog + GCS Transport)"]
 
     INT -->|"/low_level/cmd_vel, /low_level/estop, /low_level/cmd"| BRIDGE
-    BRIDGE -->|"/odom, /imu/data, /low_level/status"| INT
-    BRIDGE -->|"UDP 5000 CmdPacket (10 B)"| STM["STM32F407 + W5500<br/>192.168.0.50"]
-    STM -->|"UDP 5001 TelemPacket (54 B)"| BRIDGE
+    BRIDGE -->|"/odom, /imu/data, /low_level/status, /low_level/battery_v"| INT
+    BRIDGE -->|"UDP 5000 CmdPacket (11 B CRC16)"| STM["STM32F407 + W5500<br/>192.168.0.50"]
+    STM -->|"UDP 5001 TelemPacket (66 B CRC16)"| BRIDGE
 
     INT -->|"/comm/telemetry_raw (40 B CRC16)"| BRIDGE
     BRIDGE -.->|"/comm/cmd"| INT
@@ -91,9 +118,11 @@ flowchart LR
     INT --> OUT["/odometry/filtered, /odometry/gps, TF map->odom->base_link<br/>/integrator/state, /integrator/heading_deg, /comm/telemetry_json"]
 ```
 
+### Architecture / Design Notes (Untuk Profesional)
 - **Pemisahan Tanggung Jawab (*Separation of Concerns*):**
   - `patrol_bridge_node` **murni** lapisan I/O hardware STM32F4 & transport komunikasi UDP GCS dengan *hardware safety watchdog* (`cmd_vel_timeout`). Jika `patrol_integrator_node` mati paksa saat robot bergerak, watchdog langsung mengirim `v=0, w=0` ke STM32F4 secara deterministik. Saat `use_integrator:=false`, `patrol_bridge_node` langsung menerima `/cmd_vel` dan menerbitkan TF `odom -> base_link`.
-  - `patrol_integrator_node` mengoordinasikan 4 sub-integrator RAII secara sinkron dalam satu *executor* (bebas *race condition*): **Localization** (Dual 2D EKF, dapat di-bypass via `use_ekf:=false` tanpa mematikan sub-integrator lain), **Perception**, **Joystick & Priority Arbiter** (50 Hz), serta **Health, FSM & Compact Telemetry** (10 Hz).
+  - `patrol_integrator_node` menjalankan satu kelas `patrol_bridge::Integrator` dengan satu siklus periodik `integrate()` (**20 Hz**): mengumpulkan input mentah, memfusi pose lewat Dual 2D EKF (`PatrolIntegrator`), menghitung orang terdeteksi ZED 2i (`PerceptionSubIntegrator`), memilih perintah gerak aman (`JoystickIntegrator`), menulis ke satu struct `IntegratorState` (`TelemetryPayload` 35 B + flag `running`), dan memetakan sinyal ke Patrol FSM (`updateFsmState()`). Detail lengkap tersedia di [docs/integrator.md](docs/integrator.md).
+- **Single Source of Truth Protokol Biner:** `firmware/PatrolSTM/Core/Inc/protocol.h` dan `src/patrol_bridge/include/patrol_bridge/protocol.hpp` berbagi layout byte-per-byte identik (`CmdPacket` 11 B, `TelemPacket` 66 B, bitmask 16-bit `STATUS_*`, dan `CRC-16/CCITT-FALSE`), diverifikasi saat kompilasi oleh `static_assert` pada unit test GoogleTest.
 - **Dual 2D EKF Bebas *Double-Counting* IMU (C++17 murni):** `ekf_odom` hanya memfusi kecepatan encoder (`/odom.twist`) + `gyro_z` IMU (`/imu/data.angular_velocity.z`) setelah penyelarasan awal yaw satu kali sehingga bebas *double-counting* yaw IMU dan menjaga kontinuitas lokal `odom -> base_link` sesuai REP-105; `ekf_map` memfusi yaw absolut IMU terdekorrelasi (`imu_yaw_decorr_scale = 2.5`, digerbang terhadap `ekf_map_.yaw()`) + posisi GPS ENU + GPS COG untuk `/odometry/filtered` dan TF `map -> odom`.
 
 ### Format Byte-Level Protokol Telemetri Kompak (40 Byte, Little-Endian, CRC-16/CCITT-FALSE)
@@ -150,7 +179,9 @@ patrol_ws/
 │   ├── Dockerfile.zed.jetson            # ZED SDK 5.2 (L4T 35.4) + zed-ros2-wrapper v5.2.2 + ROS 2 Humble (ARM64)
 │   └── Dockerfile.zed.x86               # ZED SDK 5.2 (CUDA 12.8) + zed-ros2-wrapper v5.2.2 + ROS 2 Humble (Laptop x86_64)
 ├── docs/
+│   ├── integrator.md                    # Arsitektur Integrator, tabel field byte-level, status_bits, & Patrol FSM
 │   └── nomachine_setup.md               # Panduan Remote Access NoMachine (headless) & alur kerja patrol_ws
+├── CHANGELOG.md                         # Catatan rilis & perubahan (Keep a Changelog)
 ├── models/
 │   └── .gitkeep                         # Penyimpanan lokal model YOLOv11s (.pt/.onnx/.engine, git-ignored)
 ├── scripts/
