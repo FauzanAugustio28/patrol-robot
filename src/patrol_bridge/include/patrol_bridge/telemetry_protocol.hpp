@@ -1,5 +1,5 @@
 // Copyright 2026 Patrol Robot Workspace
-// Compact binary low-level telemetry codec (CRC-16/CCITT-FALSE, little-endian) and aggregator.
+// Compact binary telemetry codec (CRC-16/CCITT-FALSE), FSM mapper, and unified Patrol Integrator.
 #pragma once
 
 #include <algorithm>
@@ -11,9 +11,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
+#include "patrol_bridge/integrator.hpp"
+#include "patrol_bridge/joystick_integrator.hpp"
 #include "patrol_bridge/low_level_status.hpp"
 #include "patrol_bridge/protocol.hpp"
 
@@ -24,25 +28,22 @@ inline constexpr uint8_t kTelemSof0 = 0x50U;  // 'P'
 inline constexpr uint8_t kTelemSof1 = 0x54U;  // 'T'
 inline constexpr uint8_t kTelemProtoVersion = 1U;
 inline constexpr uint16_t kHaccUnknownCm = 0xFFFFU;
+inline constexpr double kLatDegToM = 111132.92;
+inline constexpr double kLonDegToM = 111319.49;
 
-// 16-bit status bitmask (Bits 0..10 active; Bits 11..15 reserved = 0).
-inline constexpr uint16_t kStatusEstop = 1U << 0;
-inline constexpr uint16_t kStatusBumper = 1U << 1;
-inline constexpr uint16_t kStatusStall = 1U << 2;
-inline constexpr uint16_t kStatusBattLow = 1U << 3;
-inline constexpr uint16_t kStatusBattCritical = 1U << 4;
-inline constexpr uint16_t kStatusImuFault = 1U << 5;
-inline constexpr uint16_t kStatusGpsFault = 1U << 6;
-inline constexpr uint16_t kStatusCamFault = 1U << 7;
-inline constexpr uint16_t kStatusMotorFault = 1U << 8;
-inline constexpr uint16_t kStatusPersonAlarm = 1U << 9;
-inline constexpr uint16_t kStatusGeofence = 1U << 10;
-inline constexpr uint16_t kStatusValidMask = 0x07FFU;
-
-static_assert(kStatusEstop == kHwFaultEstop, "Hardware ESTOP bit mismatch");
-static_assert(kStatusBumper == kHwFaultBumper, "Hardware BUMPER bit mismatch");
-static_assert(kStatusImuFault == kHwFaultImu, "Hardware IMU_FAULT bit mismatch");
-static_assert(kStatusMotorFault == kHwFaultMotor, "Hardware MOTOR_FAULT bit mismatch");
+// 16-bit status bitmask shared 1:1 with protocol.h / protocol.hpp.
+inline constexpr uint16_t kStatusEstop = proto::kStatusEstop;
+inline constexpr uint16_t kStatusBumper = proto::kStatusBumper;
+inline constexpr uint16_t kStatusStall = proto::kStatusStall;
+inline constexpr uint16_t kStatusBattLow = proto::kStatusBattLow;
+inline constexpr uint16_t kStatusBattCritical = proto::kStatusBattCritical;
+inline constexpr uint16_t kStatusImuFault = proto::kStatusImuFault;
+inline constexpr uint16_t kStatusGpsFault = proto::kStatusGpsFault;
+inline constexpr uint16_t kStatusCamFault = proto::kStatusCamFault;
+inline constexpr uint16_t kStatusMotorFault = proto::kStatusMotorFault;
+inline constexpr uint16_t kStatusPersonAlarm = proto::kStatusPersonAlarm;
+inline constexpr uint16_t kStatusGeofence = proto::kStatusGeofence;
+inline constexpr uint16_t kStatusValidMask = proto::kStatusValidMask;
 
 enum class FsmState : uint8_t
 {
@@ -91,7 +92,7 @@ inline const char * fsmReasonName(FsmReason r) noexcept
 
 #pragma pack(push, 1)
 
-// Compact 35-byte telemetry payload (little-endian POD).
+// Compact 35-byte patrol integrator state payload (little-endian POD).
 struct TelemetryPayload
 {
   uint8_t ver_id = 0;         // [7:4] protocol version (0..15), [3:0] robot_id (0..15)
@@ -110,8 +111,8 @@ struct TelemetryPayload
   int16_t vx = 0;             // linear velocity in cm/s
   int16_t yaw_rate = 0;       // yaw rate in deg/s
   uint16_t heading = 0;       // compass/fused heading in 0.01 deg [0..35999]
-  int16_t pitch = 0;          // pitch angle in 0.01 deg (cdeg, matches STM32 IMU)
-  int16_t roll = 0;           // roll angle in 0.01 deg (cdeg, matches STM32 IMU)
+  int16_t pitch = 0;          // pitch angle in 0.01 deg
+  int16_t roll = 0;           // roll angle in 0.01 deg
   uint8_t batt_0v2 = 0;       // battery voltage in 0.2 V/LSB (0.0..51.0 V)
 };
 
@@ -233,16 +234,7 @@ inline int16_t encodeAngleCdeg(double angle_deg) noexcept
 
 inline uint16_t crc16Ccitt(const uint8_t * data, size_t len) noexcept
 {
-  uint16_t crc = 0xFFFFU;
-  for (size_t i = 0; i < len; ++i) {
-    crc ^= static_cast<uint16_t>(data[i]) << 8U;
-    for (int bit = 0; bit < 8; ++bit) {
-      crc = ((crc & 0x8000U) != 0U) ?
-        static_cast<uint16_t>((crc << 1U) ^ 0x1021U) :
-        static_cast<uint16_t>(crc << 1U);
-    }
-  }
-  return crc;
+  return proto::crc16Ccitt(data, len);
 }
 
 namespace codec_detail
@@ -290,8 +282,6 @@ inline int32_t getI32Le(const uint8_t * src) noexcept
 
 }  // namespace codec_detail
 
-// Symmetric little-endian frame encoder (strict-aliasing & alignment safe on x86_64 and aarch64).
-// Returns encoded byte count (40), or 0 if buffer is null or too small.
 inline size_t encodeTelemetry(
   const TelemetryPayload & p, uint8_t * out, size_t cap) noexcept
 {
@@ -327,7 +317,6 @@ inline size_t encodeTelemetry(
   return kTelemetryFrameBytes;
 }
 
-// Symmetric frame decoder with SOF, length, reserved-bit, and CRC-16 validation.
 inline bool decodeTelemetry(
   const uint8_t * buf, size_t len, TelemetryPayload & out) noexcept
 {
@@ -363,8 +352,6 @@ inline bool decodeTelemetry(
   return true;
 }
 
-// Zero-allocation streaming frame decoder for byte-oriented links (UART/radio/TCP).
-// Resynchronizes automatically after noise, corrupt CRC, or truncated partial frames.
 class TelemetryStreamDecoder
 {
 public:
@@ -440,8 +427,7 @@ private:
   uint64_t rejected_ = 0U;
 };
 
-// Minimal zero-allocation extractor for patrol_vision /perception/detections_json 2D payload.
-// Reads "counts":{"person":N} first; falls back to counting "label":"person" entries.
+// Zero-allocation extractor for patrol_vision /perception/detections_json.
 inline int extractPersonCountJson(std::string_view json) noexcept
 {
   const size_t counts_pos = json.find("\"counts\"");
@@ -483,7 +469,7 @@ inline int extractPersonCountJson(std::string_view json) noexcept
 }
 
 // ============================================================================
-// PerceptionSubIntegrator: /perception/detections_json -> person counts & CAM_FAULT
+// PerceptionSubIntegrator: /perception/detections_json -> persons_now & CAM_FAULT
 // ============================================================================
 struct PerceptionConfig
 {
@@ -510,8 +496,8 @@ class PerceptionSubIntegrator
 {
 public:
   explicit PerceptionSubIntegrator(const PerceptionConfig & cfg = PerceptionConfig{})
-  : cam_timeout_ns_(static_cast<int64_t>(cfg.cam_timeout_sec * 1e9)),
-    person_cooldown_ns_(static_cast<int64_t>(cfg.person_cooldown_sec * 1e9))
+  : cam_timeout_ns_(secToNs(cfg.cam_timeout_sec)),
+    person_cooldown_ns_(secToNs(cfg.person_cooldown_sec))
   {}
 
   void onDetectionsJson(std::string_view json, int64_t now_ns) noexcept
@@ -555,7 +541,7 @@ private:
 };
 
 // ============================================================================
-// LowLevelIntegrator: Health, FSM & Compact Binary Telemetry Sub-Integrator
+// LowLevelIntegrator: Health validation, Patrol FSM mapper & Telemetry builder
 // ============================================================================
 struct LowLevelConfig
 {
@@ -568,13 +554,13 @@ struct LowLevelConfig
   double person_cooldown_sec = 5.0;
   double bumper_cooldown_sec = 1.0;
   double stall_duration_sec = 0.5;
-  int stall_pwm_thresh = 800;       // STM32 PWM (|pwm| out of 4080)
-  double stall_rpm_thresh = 3.0;    // wheel RPM considered stalled under PWM drive
-  double batt_low_v = 21.6;         // 6S LiPo low threshold (3.6 V/cell)
-  double batt_critical_v = 19.8;    // 6S LiPo critical threshold (3.3 V/cell)
+  int stall_pwm_thresh = 800;
+  double stall_rpm_thresh = 3.0;
+  double batt_low_v = 21.6;
+  double batt_critical_v = 19.8;
   double gps_hdop_scale_m = 1.5;
   double gps_min_std_m = 1.5;
-  double geofence_radius_m = 0.0;   // 0 = disabled
+  double geofence_radius_m = 0.0;
   bool has_ref_latlon = false;
   double ref_lat_deg = 0.0;
   double ref_lon_deg = 0.0;
@@ -592,10 +578,7 @@ struct LowLevelConfig
            pos(batt_low_v) && pos(batt_critical_v) && batt_low_v > batt_critical_v &&
            pos(gps_hdop_scale_m) && pos(gps_min_std_m) &&
            std::isfinite(geofence_radius_m) && geofence_radius_m >= 0.0 &&
-           (!has_ref_latlon ||
-           (std::isfinite(ref_lat_deg) && std::isfinite(ref_lon_deg) &&
-           ref_lat_deg >= -90.0 && ref_lat_deg <= 90.0 &&
-           ref_lon_deg >= -180.0 && ref_lon_deg <= 180.0));
+           (!has_ref_latlon || isValidLatLon(ref_lat_deg, ref_lon_deg));
   }
 };
 
@@ -624,10 +607,13 @@ public:
     last_mcu_ns_ = now_ns;
     mcu_flags_ = st.flags;
     mcu_mode_ = st.mode;
+    mcu_estop_ = st.estop_hw || ((st.status_bits & kStatusEstop) != 0U);
 
     imu_ok_ = (st.flags & proto::kFlagImuOk) != 0U;
     tilt_active_ = (st.flags & proto::kFlagTilt) != 0U;
-    const bool impact_now = (st.flags & proto::kFlagImpact) != 0U;
+
+    const bool impact_now =
+      ((st.flags & proto::kFlagImpact) != 0U) || ((st.status_bits & kStatusBumper) != 0U);
     if (impact_now && !prev_impact_ &&
       (!has_bumper_evt_ || (now_ns - last_bumper_ns_) >= bumper_cooldown_ns_))
     {
@@ -638,15 +624,24 @@ public:
     prev_impact_ = impact_now;
     bumper_active_ = impact_now;
 
-    // Motor stall detection: significant PWM drive with near-zero wheel RPM on either side.
-    const bool side_stalling =
+    if (st.cnt_bumper < last_mcu_cnt_bumper_) {mcu_bumper_base_ = 0U;}
+    last_mcu_cnt_bumper_ = st.cnt_bumper;
+    if (st.cnt_bumper >= mcu_bumper_base_) {
+      cnt_bumper_ = std::max<uint16_t>(cnt_bumper_, st.cnt_bumper - mcu_bumper_base_);
+    }
+
+    const bool mcu_stall_bit = (st.status_bits & kStatusStall) != 0U;
+    const bool side_stalling = mcu_stall_bit ||
       (std::abs(static_cast<int>(st.pwm_l)) >= cfg_.stall_pwm_thresh &&
       std::abs(st.rpm_l) <= cfg_.stall_rpm_thresh) ||
       (std::abs(static_cast<int>(st.pwm_r)) >= cfg_.stall_pwm_thresh &&
       std::abs(st.rpm_r) <= cfg_.stall_rpm_thresh);
 
     if (side_stalling) {
-      if (!stall_timing_) {
+      if (mcu_stall_bit && !stall_active_) {
+        stall_active_ = true;
+        if (cnt_stall_ < 65535U) {++cnt_stall_;}
+      } else if (!stall_timing_) {
         stall_timing_ = true;
         stall_start_ns_ = now_ns;
       } else if (!stall_active_ && (now_ns - stall_start_ns_) >= stall_duration_ns_) {
@@ -658,21 +653,37 @@ public:
       stall_active_ = false;
     }
 
-    if (std::isfinite(st.vx_mps)) {
+    if (st.cnt_stall < last_mcu_cnt_stall_) {mcu_stall_base_ = 0U;}
+    last_mcu_cnt_stall_ = st.cnt_stall;
+    if (st.cnt_stall >= mcu_stall_base_) {
+      cnt_stall_ = std::max<uint16_t>(cnt_stall_, st.cnt_stall - mcu_stall_base_);
+    }
+
+    if (!has_ext_motion_ && std::isfinite(st.vx_mps)) {
       vx_mps_ = st.vx_mps;
+    }
+    if (st.batt_0v2 > 0U &&
+      (!has_topic_batt_ || (now_ns - last_topic_batt_ns_) > batt_timeout_ns_))
+    {
+      has_batt_ = true;
+      last_batt_ns_ = now_ns;
+      batt_v_ = decodeBattery0v2(st.batt_0v2);
     }
   }
 
   void onMotionState(
     double vx_mps, double yaw_rate_dps, double heading_deg,
-    double pitch_deg, double roll_deg, bool imu_valid) noexcept
+    double pitch_deg, double roll_deg, bool imu_valid, bool heading_valid = false) noexcept
   {
     has_ext_motion_ = true;
     ext_imu_valid_ = imu_valid;
-    if (std::isfinite(vx_mps)) {vx_mps_ = vx_mps;}
+    ext_heading_valid_ = imu_valid || heading_valid;
+    ext_vx_valid_ = std::isfinite(vx_mps);
+    if (ext_vx_valid_) {vx_mps_ = vx_mps;}
+    ext_wz_valid_ = std::isfinite(yaw_rate_dps) && (imu_valid || ext_vx_valid_);
+    if (ext_wz_valid_) {yaw_rate_dps_ = yaw_rate_dps;}
+    if (ext_heading_valid_) {heading_cdeg_ = encodeHeadingCdeg(heading_deg);}
     if (imu_valid) {
-      yaw_rate_dps_ = std::isfinite(yaw_rate_dps) ? yaw_rate_dps : 0.0;
-      heading_cdeg_ = encodeHeadingCdeg(heading_deg);
       pitch_cdeg_ = encodeAngleCdeg(pitch_deg);
       roll_cdeg_ = encodeAngleCdeg(roll_deg);
     }
@@ -685,6 +696,9 @@ public:
     st.tick_ms = t.tick_ms;
     st.mode = t.mode;
     st.flags = t.flags;
+    st.status_bits = t.status_bits;
+    st.cnt_bumper = t.cnt_bumper;
+    st.cnt_stall = t.cnt_stall;
     st.pwm_l = t.pwmL;
     st.pwm_r = t.pwmR;
     st.rpm_l =
@@ -693,7 +707,9 @@ public:
     st.rpm_r =
       0.5 * (std::abs(static_cast<double>(t.rpm10[2])) +
       std::abs(static_cast<double>(t.rpm10[3]))) * 0.1;
-    st.vx_mps = std::isfinite(odom_vx_mps) ? odom_vx_mps : 0.0;
+    st.vx_mps = std::isfinite(odom_vx_mps) ? odom_vx_mps : (static_cast<double>(t.vx_cms) * 0.01);
+    st.yaw_rate_dps = t.yaw_rate_dps;
+    st.batt_0v2 = t.batt_0v2;
     onMcuStatus(st, now_ns);
 
     has_ext_motion_ = false;
@@ -708,11 +724,7 @@ public:
   void onGpsFix(
     double lat_deg, double lon_deg, int fix_type, double hacc_m, int64_t now_ns) noexcept
   {
-    const bool valid =
-      std::isfinite(lat_deg) && std::isfinite(lon_deg) &&
-      lat_deg >= -90.0 && lat_deg <= 90.0 && lon_deg >= -180.0 && lon_deg <= 180.0 &&
-      !(std::abs(lat_deg) < 1e-6 && std::abs(lon_deg) < 1e-6) && fix_type > 0;
-    if (!valid) {
+    if (!isValidLatLon(lat_deg, lon_deg) || fix_type <= 0) {
       gps_fix_type_ = 0U;
       return;
     }
@@ -759,14 +771,7 @@ public:
 
   void setRefLatLon(double ref_lat_deg, double ref_lon_deg) noexcept
   {
-    if (cfg_.has_ref_latlon) {return;}  // preserve explicit fixed ref_lat/ref_lon
-    if (!std::isfinite(ref_lat_deg) || !std::isfinite(ref_lon_deg) ||
-      ref_lat_deg < -90.0 || ref_lat_deg > 90.0 ||
-      ref_lon_deg < -180.0 || ref_lon_deg > 180.0 ||
-      (std::abs(ref_lat_deg) < 1e-6 && std::abs(ref_lon_deg) < 1e-6))
-    {
-      return;
-    }
+    if (cfg_.has_ref_latlon || !isValidLatLon(ref_lat_deg, ref_lon_deg)) {return;}
     has_ref_ = true;
     ref_lat_ = ref_lat_deg;
     ref_lon_ = ref_lon_deg;
@@ -776,6 +781,8 @@ public:
   {
     cnt_bumper_ = 0U;
     cnt_stall_ = 0U;
+    mcu_bumper_base_ = last_mcu_cnt_bumper_;
+    mcu_stall_base_ = last_mcu_cnt_stall_;
     perception_.resetCounter();
     ext_perception_.cnt_person = 0U;
   }
@@ -784,7 +791,9 @@ public:
   {
     if (!std::isfinite(voltage_v) || voltage_v < 0.0) {return;}
     has_batt_ = true;
+    has_topic_batt_ = true;
     last_batt_ns_ = now_ns;
+    last_topic_batt_ns_ = now_ns;
     batt_v_ = voltage_v;
   }
 
@@ -794,79 +803,96 @@ public:
     joy_disconnect_hold_ = joy_disconnect_hold;
   }
 
+  // Maps external safety, health, and mode signals into Patrol FSM state & reason.
+  void updateFsmState(
+    bool estop, bool mcu_fresh, bool batt_crit, bool imu_healthy,
+    bool gps_fresh, bool cam_fresh, bool geofence_breach, uint8_t cur_persons,
+    FsmState & out_state, FsmReason & out_reason) const noexcept
+  {
+    out_state = FsmState::INIT;
+    out_reason = FsmReason::NONE;
+    if (estop) {
+      out_state = FsmState::ESTOP;
+      out_reason = FsmReason::ESTOP_ACTIVE;
+    } else if (batt_crit) {
+      out_state = FsmState::FAULT;
+      out_reason = FsmReason::BATT_CRITICAL;
+    } else if (mcu_fresh && tilt_active_) {
+      out_state = FsmState::FAULT;
+      out_reason = FsmReason::TILT_SAFETY;
+    } else if (mcu_fresh && stall_active_) {
+      out_state = FsmState::FAULT;
+      out_reason = FsmReason::MOTOR_STALL;
+    } else if (joy_disconnect_hold_) {
+      out_state = FsmState::IDLE;
+      out_reason = FsmReason::JOY_DISCONNECT;
+    } else if (!mcu_fresh) {
+      out_state = has_mcu_ ? FsmState::FAULT : FsmState::IDLE;
+      out_reason = FsmReason::MCU_TIMEOUT;
+    } else {
+      out_state = (mcu_mode_ == proto::kModeAuto) ? FsmState::AUTO : FsmState::MANUAL;
+      if (bumper_active_) {
+        out_reason = FsmReason::IMPACT_BUMPER;
+      } else if (geofence_breach) {
+        out_reason = FsmReason::GEOFENCE_BREACH;
+      } else if (cur_persons > 0U) {
+        out_reason = FsmReason::PERSON_ALERT;
+      } else if (!imu_healthy) {
+        out_reason = FsmReason::IMU_FAULT;
+      } else if (!gps_fresh) {
+        out_reason = FsmReason::GPS_FAULT;
+      } else if (!cam_fresh) {
+        out_reason = FsmReason::CAM_FAULT;
+      }
+    }
+  }
+
   TelemetryPayload buildTelemetry(int64_t now_ns) noexcept
   {
     TelemetryPayload p{};
     p.ver_id = packVerId(cfg_.protocol_version, cfg_.robot_id);
     p.seq = seq_++;
 
-    const bool mcu_fresh = has_mcu_ && (now_ns - last_mcu_ns_) <= mcu_timeout_ns_;
+    const bool mcu_fresh = isMcuFresh(now_ns);
+    const bool estop = estop_active_ || (mcu_fresh && mcu_estop_);
     const bool gps_fresh =
       has_gps_ && gps_fix_type_ > 0U && (now_ns - last_gps_ns_) <= gps_timeout_ns_;
     const PerceptionState perc =
       use_ext_perception_ ? ext_perception_ : perception_.evaluate(now_ns);
     const bool cam_fresh = perc.cam_fresh;
     const bool batt_fresh = has_batt_ && (now_ns - last_batt_ns_) <= batt_timeout_ns_;
-    const bool imu_healthy = has_ext_motion_ ? (imu_ok_ && ext_imu_valid_) : imu_ok_;
+    const bool batt_low = batt_fresh && batt_v_ > 0.0 && batt_v_ <= cfg_.batt_low_v;
+    const bool batt_crit = batt_fresh && batt_v_ > 0.0 && batt_v_ <= cfg_.batt_critical_v;
+    const bool imu_healthy = has_ext_motion_ ? ext_imu_valid_ : (mcu_fresh && imu_ok_);
 
     uint16_t bits = 0U;
-    if (estop_active_) {bits |= kStatusEstop;}
+    if (estop) {bits |= kStatusEstop;}
     if (mcu_fresh && bumper_active_) {bits |= kStatusBumper;}
     if (mcu_fresh && stall_active_) {bits |= kStatusStall;}
-    if (batt_fresh && batt_v_ > 0.0) {
-      if (batt_v_ <= cfg_.batt_low_v) {bits |= kStatusBattLow;}
-      if (batt_v_ <= cfg_.batt_critical_v) {bits |= kStatusBattCritical;}
-    }
-    if (!mcu_fresh || !imu_healthy) {bits |= kStatusImuFault;}
+    if (batt_low) {bits |= kStatusBattLow;}
+    if (batt_crit) {bits |= kStatusBattCritical;}
+    if (!imu_healthy) {bits |= kStatusImuFault;}
     if (!gps_fresh) {bits |= kStatusGpsFault;}
     if (!cam_fresh) {bits |= kStatusCamFault;}
     if (!mcu_fresh || tilt_active_ || stall_active_) {bits |= kStatusMotorFault;}
-
-    const uint8_t cur_persons = perc.persons_now;
     if (perc.person_alarm) {bits |= kStatusPersonAlarm;}
 
     bool geofence_breach = false;
     if (gps_fresh && has_ref_ && cfg_.geofence_radius_m > 0.0) {
-      const double dlat_m = (lat_deg_ - ref_lat_) * 111132.92;
-      const double cos_lat = std::cos(ref_lat_ * (3.14159265358979323846 / 180.0));
-      const double dlon_m = (lon_deg_ - ref_lon_) * 111319.49 * cos_lat;
+      const double dlat_m = (lat_deg_ - ref_lat_) * kLatDegToM;
+      const double cos_lat = std::cos(ref_lat_ * kDeg2Rad);
+      const double dlon_m = (lon_deg_ - ref_lon_) * kLonDegToM * cos_lat;
       if (std::hypot(dlat_m, dlon_m) > cfg_.geofence_radius_m) {
         geofence_breach = true;
         bits |= kStatusGeofence;
       }
     }
 
-    // Deterministic FSM state & primary reason resolution.
     FsmState state = FsmState::INIT;
     FsmReason reason = FsmReason::NONE;
-    if (estop_active_) {
-      state = FsmState::ESTOP;
-      reason = FsmReason::ESTOP_ACTIVE;
-    } else if (batt_fresh && batt_v_ > 0.0 && batt_v_ <= cfg_.batt_critical_v) {
-      state = FsmState::FAULT;
-      reason = FsmReason::BATT_CRITICAL;
-    } else if (mcu_fresh && tilt_active_) {
-      state = FsmState::FAULT;
-      reason = FsmReason::TILT_SAFETY;
-    } else if (mcu_fresh && stall_active_) {
-      state = FsmState::FAULT;
-      reason = FsmReason::MOTOR_STALL;
-    } else if (joy_disconnect_hold_) {
-      state = FsmState::IDLE;
-      reason = FsmReason::JOY_DISCONNECT;
-    } else if (!mcu_fresh) {
-      state = has_mcu_ ? FsmState::FAULT : FsmState::IDLE;
-      reason = FsmReason::MCU_TIMEOUT;
-    } else {
-      state = (mcu_mode_ == proto::kModeAuto) ? FsmState::AUTO : FsmState::MANUAL;
-      if (bumper_active_) {reason = FsmReason::IMPACT_BUMPER;} else if (geofence_breach) {
-        reason = FsmReason::GEOFENCE_BREACH;
-      } else if (cur_persons > 0U) {reason = FsmReason::PERSON_ALERT;} else if (!imu_healthy) {
-        reason = FsmReason::IMU_FAULT;
-      } else if (!gps_fresh) {reason = FsmReason::GPS_FAULT;} else if (!cam_fresh) {
-        reason = FsmReason::CAM_FAULT;
-      }
-    }
+    updateFsmState(
+      estop, mcu_fresh, batt_crit, imu_healthy, gps_fresh, cam_fresh,
+      geofence_breach, perc.persons_now, state, reason);
 
     p.fsm_state = static_cast<uint8_t>(state);
     p.fsm_reason = static_cast<uint8_t>(reason);
@@ -874,7 +900,7 @@ public:
     p.cnt_bumper = cnt_bumper_;
     p.cnt_stall = cnt_stall_;
     p.cnt_person = perc.cnt_person;
-    p.persons_now = cur_persons;
+    p.persons_now = perc.persons_now;
 
     if (gps_fresh && has_ref_) {
       p.dlat = encodeDeltaDeg1e6(lat_deg_, ref_lat_);
@@ -893,15 +919,18 @@ public:
       p.sat_fix = packSatFix(0U, 0U);
     }
 
-    if (mcu_fresh) {
-      p.vx = encodeVxCmps(vx_mps_);
-      p.yaw_rate = imu_healthy ? encodeYawRateDps(yaw_rate_dps_) : 0;
-      p.heading = imu_healthy ? heading_cdeg_ : 0U;
-      p.pitch = imu_healthy ? pitch_cdeg_ : 0;
-      p.roll = imu_healthy ? roll_cdeg_ : 0;
-    }
+    const bool vx_ok = has_ext_motion_ ? ext_vx_valid_ : mcu_fresh;
+    const bool wz_ok = has_ext_motion_ ? ext_wz_valid_ : (mcu_fresh && imu_ok_);
+    const bool hdg_ok = has_ext_motion_ ? ext_heading_valid_ : (mcu_fresh && imu_ok_);
+    const bool att_ok = has_ext_motion_ ? ext_imu_valid_ : (mcu_fresh && imu_ok_);
 
+    p.vx = vx_ok ? encodeVxCmps(vx_mps_) : 0;
+    p.yaw_rate = wz_ok ? encodeYawRateDps(yaw_rate_dps_) : 0;
+    p.heading = hdg_ok ? heading_cdeg_ : 0U;
+    p.pitch = att_ok ? pitch_cdeg_ : 0;
+    p.roll = att_ok ? roll_cdeg_ : 0;
     p.batt_0v2 = batt_fresh ? encodeBattery0v2(batt_v_) : 0U;
+
     last_payload_ = p;
     return p;
   }
@@ -916,11 +945,6 @@ public:
   double refLonDeg() const noexcept {return ref_lon_;}
 
 private:
-  static constexpr int64_t secToNs(double s) noexcept
-  {
-    return static_cast<int64_t>(s * 1e9);
-  }
-
   LowLevelConfig cfg_;
   int64_t mcu_timeout_ns_ = 0;
   int64_t gps_timeout_ns_ = 0;
@@ -930,13 +954,16 @@ private:
   PerceptionSubIntegrator perception_;
 
   uint8_t seq_ = 0U;
-  bool has_mcu_ = false, imu_ok_ = false, tilt_active_ = false;
-  bool has_ext_motion_ = false, ext_imu_valid_ = false;
+  bool has_mcu_ = false, imu_ok_ = false, tilt_active_ = false, mcu_estop_ = false;
+  bool has_ext_motion_ = false, ext_imu_valid_ = false, ext_heading_valid_ = false;
+  bool ext_vx_valid_ = false, ext_wz_valid_ = false;
   bool bumper_active_ = false, prev_impact_ = false, has_bumper_evt_ = false;
   bool stall_timing_ = false, stall_active_ = false;
   uint8_t mcu_flags_ = 0U, mcu_mode_ = proto::kModeManual;
   int64_t last_mcu_ns_ = 0, last_bumper_ns_ = 0, stall_start_ns_ = 0;
   uint16_t cnt_bumper_ = 0U, cnt_stall_ = 0U;
+  uint16_t last_mcu_cnt_bumper_ = 0U, mcu_bumper_base_ = 0U;
+  uint16_t last_mcu_cnt_stall_ = 0U, mcu_stall_base_ = 0U;
   double vx_mps_ = 0.0, yaw_rate_dps_ = 0.0;
   uint16_t heading_cdeg_ = 0U;
   int16_t pitch_cdeg_ = 0, roll_cdeg_ = 0;
@@ -950,12 +977,201 @@ private:
   bool use_ext_perception_ = false;
   PerceptionState ext_perception_{};
 
-  bool has_batt_ = false;
+  bool has_batt_ = false, has_topic_batt_ = false;
   double batt_v_ = 0.0;
-  int64_t last_batt_ns_ = 0;
+  int64_t last_batt_ns_ = 0, last_topic_batt_ns_ = 0;
 
   bool estop_active_ = false, joy_disconnect_hold_ = false;
   TelemetryPayload last_payload_{};
+};
+
+// ============================================================================
+// Unified Patrol Integrator: Single Integrate() Pipeline & World State
+//   Raw Inputs -> Sub-Integrators (Pose EKF + Perception + Control) ->
+//   Single IntegratorState -> Patrol FSM (updateFsmState) -> Running Flag
+// ============================================================================
+struct UnifiedIntegratorConfig
+{
+  IntegratorConfig pose{};
+  PerceptionConfig perception{};
+  JoystickConfig joystick{};
+  LowLevelConfig telemetry{};
+
+  bool isValid() const noexcept
+  {
+    return pose.isValid() && perception.isValid() && joystick.isValid() && telemetry.isValid();
+  }
+};
+
+struct IntegratorState
+{
+  bool running = false;          // true when operational (MANUAL/AUTO) with valid sensor data
+  bool mcu_fresh = false;        // low-level STM32 status fresh within timeout
+  TelemetryPayload data{};       // unified patrol integrator fields (ver_id..batt_0v2)
+  WorldState world{};            // fused 2D pose & velocity from Pose sub-integrator
+  ControlOutput control{};       // safety-arbitrated velocity & E-STOP state
+  PerceptionState perception{};  // camera health & detected person count
+};
+
+class Integrator
+{
+public:
+  explicit Integrator(const UnifiedIntegratorConfig & cfg = UnifiedIntegratorConfig{})
+  : cfg_(cfg),
+    pose_(cfg.pose),
+    perception_(cfg.perception),
+    joystick_(std::make_unique<JoystickIntegrator>(cfg.joystick)),
+    telemetry_(cfg.telemetry)
+  {}
+
+  ~Integrator()
+  {
+    if (joystick_) {joystick_->shutdown();}
+  }
+
+  Integrator(const Integrator &) = delete;
+  Integrator & operator=(const Integrator &) = delete;
+  Integrator(Integrator &&) = default;
+  Integrator & operator=(Integrator &&) = default;
+
+  // Raw sensor input setters (called from ROS subscriptions or unit tests).
+  bool onGpsFix(
+    double lat_deg, double lon_deg, int8_t nav_status, int8_t min_valid_status,
+    uint8_t cov_type, uint8_t unknown_cov_type, double cov_e_m2, double cov_n_m2,
+    int fix_type, int64_t ros_stamp_ns, int64_t steady_ns, double alt_m = 0.0) noexcept
+  {
+    double hacc_m = -1.0;
+    if (cov_type != unknown_cov_type && allPositive({cov_e_m2, cov_n_m2})) {
+      hacc_m = std::sqrt(0.5 * (cov_e_m2 + cov_n_m2));
+    }
+    telemetry_.onGpsFix(lat_deg, lon_deg, fix_type, hacc_m, steady_ns);
+    return pose_.onGpsFix(
+      lat_deg, lon_deg, nav_status, min_valid_status,
+      cov_type, unknown_cov_type, cov_e_m2, cov_n_m2, ros_stamp_ns, alt_m);
+  }
+
+  bool onGpsHdop(double hdop, int64_t ros_ns, int64_t steady_ns) noexcept
+  {
+    telemetry_.onGpsHdop(hdop, steady_ns);
+    return pose_.onGpsHdop(hdop, ros_ns);
+  }
+
+  void onGpsSatellites(int sat_count, int64_t ros_ns, int64_t steady_ns) noexcept
+  {
+    telemetry_.onGpsSatellites(sat_count, steady_ns);
+    pose_.onGpsSatellites(sat_count, ros_ns);
+  }
+
+  bool onImu(
+    double qx, double qy, double qz, double qw, double yaw_rate_rad_s,
+    double ax_mps2, double ay_mps2, int64_t ros_stamp_ns,
+    double cov_yaw = 0.0, double cov_gz = 0.0) noexcept
+  {
+    return pose_.onImu(
+      qx, qy, qz, qw, yaw_rate_rad_s, ax_mps2, ay_mps2, ros_stamp_ns, cov_yaw, cov_gz);
+  }
+
+  bool onDirectHeading(double value, int64_t ros_ns) noexcept
+  {
+    return pose_.onDirectHeading(value, ros_ns);
+  }
+
+  bool onExternalEkf(
+    double x, double y, double qx, double qy, double qz, double qw,
+    double vx, double vy, double wz, double cov_x, double cov_y, double cov_yaw,
+    int64_t ros_stamp_ns) noexcept
+  {
+    return pose_.onEkf(x, y, qx, qy, qz, qw, vx, vy, wz, cov_x, cov_y, cov_yaw, ros_stamp_ns);
+  }
+
+  bool onOdom(
+    double x, double y, double qx, double qy, double qz, double qw,
+    double vx_mps, double wz_rad_s, int64_t ros_stamp_ns,
+    double cov_vx = 0.0, double cov_wz = 0.0) noexcept
+  {
+    return pose_.onOdom(x, y, qx, qy, qz, qw, vx_mps, wz_rad_s, ros_stamp_ns, cov_vx, cov_wz);
+  }
+
+  void onDetectionsJson(std::string_view json, int64_t steady_ns) noexcept
+  {
+    perception_.onDetectionsJson(json, steady_ns);
+  }
+
+  void onRosCmdVel(double linear_mps, double angular_rad_s, int64_t steady_ns) noexcept
+  {
+    joystick_->onRosCmdVel(linear_mps, angular_rad_s, steady_ns);
+  }
+
+  void onMcuStatus(const LowLevelMcuStatus & st, int64_t steady_ns) noexcept
+  {
+    telemetry_.onMcuStatus(st, steady_ns);
+  }
+
+  void onBatteryVoltage(double voltage_v, int64_t steady_ns) noexcept
+  {
+    telemetry_.onBatteryVoltage(voltage_v, steady_ns);
+  }
+
+  void setExternalEstop(bool active) noexcept {joystick_->setExternalEstop(active);}
+  bool clearEstop() noexcept {return joystick_->clearEstop();}
+  bool isEstopActive() const noexcept {return joystick_->isEstopActive();}
+
+  void resetCounters() noexcept
+  {
+    perception_.resetCounter();
+    telemetry_.resetCounters();
+  }
+
+  // Main periodic integration step: fuse sensors -> write single state -> update Patrol FSM.
+  const IntegratorState & integrate(int64_t ros_now_ns, int64_t steady_now_ns)
+  {
+    state_.control = joystick_->poll(steady_now_ns);
+    telemetry_.onSafetyInput(state_.control.estop_active, state_.control.disconnect_hold);
+
+    state_.world = pose_.step(ros_now_ns);
+    if (pose_.datumReady()) {
+      telemetry_.setRefLatLon(pose_.datumLat(), pose_.datumLon());
+    }
+
+    state_.perception = perception_.evaluate(steady_now_ns);
+    telemetry_.onPerceptionState(state_.perception);
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const auto & ws = state_.world;
+    const double vx_mps = (cfg_.pose.ekf_enabled && ws.ekf.valid) ? ws.ekf.vx :
+      (ws.odom.valid ? ws.odom.vx : nan);
+    const double yaw_rate_dps = ws.imu.valid ? (ws.imu.yaw_rate_rad_s * kRad2Deg) :
+      (ws.ekf.valid ? (ws.ekf.wz * kRad2Deg) :
+      (ws.odom.valid ? (ws.odom.wz * kRad2Deg) : nan));
+    const bool has_heading = (ws.heading_source != HeadingSource::NONE);
+    const double heading_compass_deg = has_heading ?
+      normalizeDeg360(90.0 - ws.fused_heading_deg) : 0.0;
+    const double pitch_deg = ws.imu.valid ? ws.imu.pitch_deg : 0.0;
+    const double roll_deg = ws.imu.valid ? ws.imu.roll_deg : 0.0;
+
+    telemetry_.onMotionState(
+      vx_mps, yaw_rate_dps, heading_compass_deg, pitch_deg, roll_deg, ws.imu.valid, has_heading);
+
+    state_.data = telemetry_.buildTelemetry(steady_now_ns);
+    state_.mcu_fresh = telemetry_.isMcuFresh(steady_now_ns);
+
+    const auto fsm = static_cast<FsmState>(state_.data.fsm_state);
+    state_.running = (fsm == FsmState::MANUAL || fsm == FsmState::AUTO) &&
+      (ws.system_status != SystemHealth::NO_DATA);
+    return state_;
+  }
+
+  const IntegratorState & state() const noexcept {return state_;}
+  const PatrolIntegrator & poseIntegrator() const noexcept {return pose_;}
+  const JoystickIntegrator & joystick() const noexcept {return *joystick_;}
+
+private:
+  UnifiedIntegratorConfig cfg_;
+  PatrolIntegrator pose_;
+  PerceptionSubIntegrator perception_;
+  std::unique_ptr<JoystickIntegrator> joystick_;
+  LowLevelIntegrator telemetry_;
+  IntegratorState state_{};
 };
 
 }  // namespace patrol_bridge

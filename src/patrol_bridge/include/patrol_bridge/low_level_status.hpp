@@ -1,5 +1,5 @@
 // Copyright 2026 Patrol Robot Workspace
-// Shared low-level MCU hardware status contract (bridge <-> integrator) without telemetry coupling.
+// Shared low-level MCU hardware status contract between patrol_bridge and patrol_integrator.
 #pragma once
 
 #include <algorithm>
@@ -18,11 +18,11 @@
 namespace patrol_bridge
 {
 
-// Hardware fault bit positions aligned 1:1 with telemetry_protocol.hpp 16-bit status_bits.
-inline constexpr uint16_t kHwFaultEstop = 1U << 0;
-inline constexpr uint16_t kHwFaultBumper = 1U << 1;
-inline constexpr uint16_t kHwFaultImu = 1U << 5;
-inline constexpr uint16_t kHwFaultMotor = 1U << 8;
+inline constexpr uint16_t kHwFaultEstop = proto::kStatusEstop;
+inline constexpr uint16_t kHwFaultBumper = proto::kStatusBumper;
+inline constexpr uint16_t kHwFaultStall = proto::kStatusStall;
+inline constexpr uint16_t kHwFaultImu = proto::kStatusImuFault;
+inline constexpr uint16_t kHwFaultMotor = proto::kStatusMotorFault;
 
 struct LowLevelMcuStatus
 {
@@ -30,18 +30,23 @@ struct LowLevelMcuStatus
   uint32_t tick_ms = 0U;
   uint8_t mode = proto::kModeManual;
   uint8_t flags = 0U;
+  uint16_t status_bits = 0U;
+  uint16_t cnt_bumper = 0U;
+  uint16_t cnt_stall = 0U;
   int16_t pwm_l = 0;
   int16_t pwm_r = 0;
   double rpm_l = 0.0;
   double rpm_r = 0.0;
   double vx_mps = 0.0;
+  int16_t yaw_rate_dps = 0;
+  uint8_t batt_0v2 = 0U;
   bool estop_hw = false;
   bool watchdog_tripped = false;
 };
 
 inline uint16_t computeHardwareFaultBits(const LowLevelMcuStatus & st) noexcept
 {
-  uint16_t bits = 0U;
+  uint16_t bits = static_cast<uint16_t>(st.status_bits & proto::kStatusValidMask);
   if (st.estop_hw) {bits |= kHwFaultEstop;}
   if ((st.flags & proto::kFlagImpact) != 0U) {bits |= kHwFaultBumper;}
   if ((st.flags & proto::kFlagImuOk) == 0U) {bits |= kHwFaultImu;}
@@ -61,24 +66,31 @@ inline void formatLowLevelStatusJson(const LowLevelMcuStatus & st, std::string &
   const bool impact = (st.flags & proto::kFlagImpact) != 0U;
   const bool hold = (st.flags & proto::kFlagHold) != 0U;
 
-  char buf[512];
+  char buf[640];
   const int n = std::snprintf(
     buf, sizeof(buf),
     "{\"seq\":%u,\"tick_ms\":%u,\"mode\":%u,\"flags\":%u,"
+    "\"status_bits\":%u,\"cnt_bumper\":%u,\"cnt_stall\":%u,"
     "\"imu_ok\":%s,\"cmd_active\":%s,\"link_up\":%s,\"diag\":%s,"
     "\"acs_ok\":%s,\"tilt\":%s,\"impact\":%s,\"hold\":%s,"
     "\"pwm_l\":%d,\"pwm_r\":%d,\"rpm_l\":%.2f,\"rpm_r\":%.2f,"
-    "\"vx\":%.4f,\"estop_hw\":%s,\"watchdog\":%s}",
+    "\"vx\":%.4f,\"yaw_rate_dps\":%d,\"batt_0v2\":%u,"
+    "\"estop_hw\":%s,\"watchdog\":%s}",
     static_cast<unsigned>(st.seq),
     static_cast<unsigned>(st.tick_ms),
     static_cast<unsigned>(st.mode),
     static_cast<unsigned>(st.flags),
+    static_cast<unsigned>(st.status_bits),
+    static_cast<unsigned>(st.cnt_bumper),
+    static_cast<unsigned>(st.cnt_stall),
     bstr(imu_ok), bstr(cmd_active), bstr(link_up), bstr(diag),
     bstr(acs_ok), bstr(tilt), bstr(impact), bstr(hold),
     static_cast<int>(st.pwm_l), static_cast<int>(st.pwm_r),
     std::isfinite(st.rpm_l) ? st.rpm_l : 0.0,
     std::isfinite(st.rpm_r) ? st.rpm_r : 0.0,
     std::isfinite(st.vx_mps) ? st.vx_mps : 0.0,
+    static_cast<int>(st.yaw_rate_dps),
+    static_cast<unsigned>(st.batt_0v2),
     bstr(st.estop_hw), bstr(st.watchdog_tripped));
   if (n > 0) {
     out.assign(buf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1U))));
@@ -150,7 +162,6 @@ inline bool parseJsonBool(std::string_view json, std::string_view key, bool & ou
 
 }  // namespace low_level_detail
 
-// Zero-allocation parser for /low_level/status JSON emitted by patrol_bridge_node.
 inline bool parseLowLevelStatusJson(std::string_view json, LowLevelMcuStatus & out) noexcept
 {
   int64_t mode = 0, flags = 0;
@@ -171,11 +182,26 @@ inline bool parseLowLevelStatusJson(std::string_view json, LowLevelMcuStatus & o
   if (low_level_detail::parseJsonInt(json, "\"tick_ms\"", iv) && iv >= 0) {
     st.tick_ms = static_cast<uint32_t>(iv);
   }
+  if (low_level_detail::parseJsonInt(json, "\"status_bits\"", iv)) {
+    st.status_bits = static_cast<uint16_t>(std::clamp<int64_t>(iv, 0, 65535));
+  }
+  if (low_level_detail::parseJsonInt(json, "\"cnt_bumper\"", iv)) {
+    st.cnt_bumper = static_cast<uint16_t>(std::clamp<int64_t>(iv, 0, 65535));
+  }
+  if (low_level_detail::parseJsonInt(json, "\"cnt_stall\"", iv)) {
+    st.cnt_stall = static_cast<uint16_t>(std::clamp<int64_t>(iv, 0, 65535));
+  }
   if (low_level_detail::parseJsonInt(json, "\"pwm_l\"", iv)) {
     st.pwm_l = static_cast<int16_t>(std::clamp<int64_t>(iv, -32768, 32767));
   }
   if (low_level_detail::parseJsonInt(json, "\"pwm_r\"", iv)) {
     st.pwm_r = static_cast<int16_t>(std::clamp<int64_t>(iv, -32768, 32767));
+  }
+  if (low_level_detail::parseJsonInt(json, "\"yaw_rate_dps\"", iv)) {
+    st.yaw_rate_dps = static_cast<int16_t>(std::clamp<int64_t>(iv, -32768, 32767));
+  }
+  if (low_level_detail::parseJsonInt(json, "\"batt_0v2\"", iv)) {
+    st.batt_0v2 = static_cast<uint8_t>(std::clamp<int64_t>(iv, 0, 255));
   }
   low_level_detail::parseJsonDouble(json, "\"rpm_l\"", st.rpm_l);
   low_level_detail::parseJsonDouble(json, "\"rpm_r\"", st.rpm_r);

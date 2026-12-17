@@ -6,8 +6,14 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstddef>
 #include <limits>
 #include <vector>
+
+#if __has_include("../../../../firmware/PatrolSTM/Core/Inc/protocol.h")
+#include "../../../../firmware/PatrolSTM/Core/Inc/protocol.h"
+#define PATROL_HAS_FW_PROTOCOL_H 1
+#endif
 
 #include "patrol_bridge/telemetry_protocol.hpp"
 
@@ -384,6 +390,93 @@ TEST(TelemetryProtocolTest, ModularPerceptionAndDecoupledMcuStatusPath)
   const auto p_reset = ll.buildTelemetry(4 * kSec);
   EXPECT_EQ(p_reset.cnt_person, 0U);
   EXPECT_NE(p_reset.status_bits & patrol_bridge::kStatusCamFault, 0U);
+}
+
+#ifdef PATROL_HAS_FW_PROTOCOL_H
+TEST(TelemetryProtocolTest, FirmwareAndPcProtocolByteLayoutsAreIdentical)
+{
+  namespace p = patrol_bridge::proto;
+  static_assert(sizeof(::CmdPacket) == sizeof(p::CmdPacket));
+  static_assert(sizeof(::TelemPacket) == sizeof(p::TelemPacket));
+  static_assert(offsetof(::CmdPacket, v) == offsetof(p::CmdPacket, v));
+  static_assert(offsetof(::CmdPacket, btn) == offsetof(p::CmdPacket, btn));
+  static_assert(offsetof(::CmdPacket, crc16) == offsetof(p::CmdPacket, crc16));
+  static_assert(offsetof(::TelemPacket, status_bits) == offsetof(p::TelemPacket, status_bits));
+  static_assert(offsetof(::TelemPacket, cnt_bumper) == offsetof(p::TelemPacket, cnt_bumper));
+  static_assert(offsetof(::TelemPacket, cnt_stall) == offsetof(p::TelemPacket, cnt_stall));
+  static_assert(offsetof(::TelemPacket, enc) == offsetof(p::TelemPacket, enc));
+  static_assert(offsetof(::TelemPacket, vx_cms) == offsetof(p::TelemPacket, vx_cms));
+  static_assert(offsetof(::TelemPacket, yaw_rate_dps) == offsetof(p::TelemPacket, yaw_rate_dps));
+  static_assert(offsetof(::TelemPacket, heading_cdeg) == offsetof(p::TelemPacket, heading_cdeg));
+  static_assert(offsetof(::TelemPacket, batt_0v2) == offsetof(p::TelemPacket, batt_0v2));
+  static_assert(offsetof(::TelemPacket, crc16) == offsetof(p::TelemPacket, crc16));
+  static_assert(STATUS_VALID_MASK == p::kStatusValidMask);
+
+  const std::array<uint8_t, 9> sample = {0xAA, 0x55, 0x07, 0xE8, 0x03, 0x00, 0x00, 0x00, 0x02};
+  EXPECT_EQ(::proto_crc16(sample.data(), sample.size()),
+      p::crc16Ccitt(sample.data(), sample.size()));
+}
+#endif
+
+TEST(TelemetryProtocolTest, UnifiedIntegratorSingleStepFusesStateAndUpdatesFsm)
+{
+  patrol_bridge::UnifiedIntegratorConfig cfg;
+  cfg.joystick.enabled = false;
+  cfg.pose.datum_avg_samples = 1;
+  cfg.telemetry.robot_id = 2U;
+  cfg.telemetry.geofence_radius_m = 100.0;
+  ASSERT_TRUE(cfg.isValid());
+
+  patrol_bridge::Integrator integ(cfg);
+  const int64_t t1 = 1 * kSec;
+
+  // Step 1: No sensors yet -> IDLE + MCU_TIMEOUT, not running, fault bits set.
+  const auto & s0 = integ.integrate(t1, t1);
+  EXPECT_FALSE(s0.running);
+  EXPECT_EQ(s0.data.seq, 0U);
+  EXPECT_EQ(s0.data.fsm_state, static_cast<uint8_t>(FsmState::IDLE));
+  EXPECT_EQ(s0.data.fsm_reason, static_cast<uint8_t>(FsmReason::MCU_TIMEOUT));
+  EXPECT_NE(s0.data.status_bits & patrol_bridge::kStatusImuFault, 0U);
+  EXPECT_NE(s0.data.status_bits & patrol_bridge::kStatusGpsFault, 0U);
+  EXPECT_NE(s0.data.status_bits & patrol_bridge::kStatusCamFault, 0U);
+
+  // Step 2: Feed healthy IMU (facing North: ENU yaw = +pi/2 -> compass = 0 deg), Odom, GPS, Camera, MCU.
+  const int64_t t2 = t1 + 50000000LL;
+  const double half_yaw = 0.25 * patrol_bridge::kPi;
+  ASSERT_TRUE(integ.onImu(0.0, 0.0, std::sin(half_yaw), std::cos(half_yaw), 0.1, 0.0, 0.0, t2));
+  ASSERT_TRUE(integ.onOdom(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.60, 0.1, t2));
+  ASSERT_TRUE(integ.onGpsFix(1.118500, 104.048500, 0, 0, 2, 0, 2.25, 2.25, 1, t2, t2, 12.0));
+  ASSERT_TRUE(integ.onGpsHdop(1.2, t2, t2));
+  integ.onGpsSatellites(10, t2, t2);
+  integ.onDetectionsJson("{\"counts\":{\"person\":3}}", t2);
+
+  patrol_bridge::LowLevelMcuStatus mcu{};
+  mcu.mode = patrol_bridge::proto::kModeAuto;
+  mcu.flags = patrol_bridge::proto::kFlagLinkUp | patrol_bridge::proto::kFlagCmdActive;
+  mcu.batt_0v2 = encodeBattery0v2(24.0);
+  integ.onMcuStatus(mcu, t2);
+
+  const auto & s1 = integ.integrate(t2, t2);
+  EXPECT_TRUE(s1.running);
+  EXPECT_EQ(s1.data.seq, 1U);
+  EXPECT_EQ(s1.data.fsm_state, static_cast<uint8_t>(FsmState::AUTO));
+  EXPECT_EQ(s1.data.fsm_reason, static_cast<uint8_t>(FsmReason::PERSON_ALERT));
+  EXPECT_EQ(s1.data.status_bits & patrol_bridge::kStatusImuFault, 0U);
+  EXPECT_EQ(s1.data.status_bits & patrol_bridge::kStatusGpsFault, 0U);
+  EXPECT_EQ(s1.data.status_bits & patrol_bridge::kStatusCamFault, 0U);
+  EXPECT_NE(s1.data.status_bits & patrol_bridge::kStatusPersonAlarm, 0U);
+  EXPECT_EQ(s1.data.persons_now, 3U);
+  EXPECT_EQ(s1.data.cnt_person, 1U);
+  EXPECT_EQ(s1.data.batt_0v2, 120U);
+  EXPECT_NEAR(s1.data.vx, 60, 15);
+
+  // Step 3: Trigger external E-STOP -> running becomes false, FSM = ESTOP.
+  integ.setExternalEstop(true);
+  const auto & s2 = integ.integrate(t2 + 50000000LL, t2 + 50000000LL);
+  EXPECT_FALSE(s2.running);
+  EXPECT_EQ(s2.data.seq, 2U);
+  EXPECT_EQ(s2.data.fsm_state, static_cast<uint8_t>(FsmState::ESTOP));
+  EXPECT_NE(s2.data.status_bits & patrol_bridge::kStatusEstop, 0U);
 }
 
 }  // namespace

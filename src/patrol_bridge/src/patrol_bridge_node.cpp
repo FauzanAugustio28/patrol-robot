@@ -22,6 +22,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/imu.hpp"
 #include "std_msgs/msg/bool.hpp"
+#include "std_msgs/msg/float32.hpp"
 #include "std_msgs/msg/float32_multi_array.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_msgs/msg/u_int16.hpp"
@@ -155,6 +156,7 @@ public:
     const auto ll_cmd_topic = nonEmpty("low_level_cmd_topic", "/low_level/cmd");
     const auto ll_status_topic = nonEmpty("low_level_status_topic", "/low_level/status");
     const auto ll_fault_topic = nonEmpty("low_level_fault_bits_topic", "/low_level/fault_bits");
+    const auto battery_topic = nonEmpty("battery_topic", "/low_level/battery_v");
     const auto comm_telem_topic = nonEmpty("comm_telemetry_topic", "/comm/telemetry_raw");
     const auto comm_cmd_topic = nonEmpty("comm_cmd_topic", "/comm/cmd");
 
@@ -215,6 +217,7 @@ public:
     odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("odom", 20);
     ll_status_pub_ = create_publisher<std_msgs::msg::String>(ll_status_topic, 20);
     ll_fault_pub_ = create_publisher<std_msgs::msg::UInt16>(ll_fault_topic, 20);
+    batt_pub_ = create_publisher<std_msgs::msg::Float32>(battery_topic, 10);
     rpm_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>("wheel_rpm", 20);
     cur_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>("patrol/current", 20);
     flags_pub_ = create_publisher<std_msgs::msg::UInt8>("patrol/flags", 20);
@@ -382,8 +385,8 @@ private:
 
   void sendPacket(int16_t v, int16_t w, uint8_t diag, uint8_t btn, bool track_link = true)
   {
-    proto::CmdPacket pkt{proto::kCmdMagic0, proto::kCmdMagic1, seq_++, v, w, diag, btn, 0};
-    pkt.chk = proto::xorChecksum(&pkt, sizeof(pkt) - 1U);
+    proto::CmdPacket pkt{proto::kCmdMagic0, proto::kCmdMagic1, seq_++, v, w, diag, btn, 0U};
+    pkt.crc16 = proto::crc16Ccitt(&pkt, sizeof(pkt) - sizeof(uint16_t));
     const bool ok = sock_.sendTo(stm_addr_, &pkt, sizeof(pkt));
     if (!track_link) {return;}
     if (!ok && tx_ok_) {
@@ -421,7 +424,8 @@ private:
       std::clamp(ang_rad_s * track_width_m_ / (2.0 * v_max_mps_), -1.0, 1.0);
     const uint8_t diag =
       (!estop_hw_ && have_diag_ && (now - last_diag_) < kPulseHold) ? diag_ : 0U;
-    const uint8_t btn = (now < manual_until_ ? proto::kBtnManual : 0U) |
+    const uint8_t btn = (estop_hw_ ? proto::kBtnEstop : 0U) |
+      (now < manual_until_ ? proto::kBtnManual : 0U) |
       ((!estop_hw_ && now < auto_until_) ? proto::kBtnAuto : 0U);
     sendPacket(
       static_cast<int16_t>(std::lround(vn * kCmdScale)),
@@ -461,7 +465,7 @@ private:
       proto::TelemPacket t{};
       std::memcpy(&t, buf.data(), sizeof(t));
       if (t.magic0 != proto::kTelemMagic0 || t.magic1 != proto::kTelemMagic1 ||
-        t.chk != proto::xorChecksum(&t, sizeof(t) - 1U)) {continue;}
+        t.crc16 != proto::crc16Ccitt(&t, sizeof(t) - sizeof(uint16_t))) {continue;}
       handleTelem(t);
     }
   }
@@ -581,6 +585,9 @@ private:
     st.tick_ms = t.tick_ms;
     st.mode = t.mode;
     st.flags = t.flags;
+    st.status_bits = t.status_bits;
+    st.cnt_bumper = t.cnt_bumper;
+    st.cnt_stall = t.cnt_stall;
     st.pwm_l = t.pwmL;
     st.pwm_r = t.pwmR;
     st.rpm_l =
@@ -589,8 +596,10 @@ private:
     st.rpm_r =
       0.5 * (std::abs(static_cast<double>(t.rpm10[2])) +
       std::abs(static_cast<double>(t.rpm10[3]))) * kDps10ToDps;
-    st.vx_mps = last_odom_vx_mps_;
-    st.estop_hw = estop_hw_;
+    st.vx_mps = have_prev_ ? last_odom_vx_mps_ : (static_cast<double>(t.vx_cms) * 0.01);
+    st.yaw_rate_dps = t.yaw_rate_dps;
+    st.batt_0v2 = t.batt_0v2;
+    st.estop_hw = estop_hw_ || ((t.status_bits & proto::kStatusEstop) != 0U);
     st.watchdog_tripped = watchdog_tripped_;
 
     patrol_bridge::formatLowLevelStatusJson(st, ll_status_msg_.data);
@@ -599,6 +608,12 @@ private:
     std_msgs::msg::UInt16 fault_msg;
     fault_msg.data = patrol_bridge::computeHardwareFaultBits(st);
     ll_fault_pub_->publish(fault_msg);
+
+    if (t.batt_0v2 > 0U) {
+      std_msgs::msg::Float32 batt_msg;
+      batt_msg.data = static_cast<float>(t.batt_0v2) * 0.2f;
+      batt_pub_->publish(batt_msg);
+    }
   }
 
   void publishTelemetryAux(const proto::TelemPacket & t)
@@ -641,6 +656,7 @@ private:
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr ll_status_pub_, comm_cmd_pub_;
   rclcpp::Publisher<std_msgs::msg::UInt16>::SharedPtr ll_fault_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr batt_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr rpm_pub_, cur_pub_;
   rclcpp::Publisher<std_msgs::msg::UInt8>::SharedPtr flags_pub_, mode_pub_;
   std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_;
