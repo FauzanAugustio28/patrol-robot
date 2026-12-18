@@ -21,8 +21,8 @@
 #define CMD_TIMEOUT_MS   500U    /* tidak ada perintah selama ini -> motor STOP otomatis */
 
 /* ===================== KECEPATAN (PWM resolusi asli timer STM32) =====================*/
-#define PWM_MAX                 4080
-#define DIAG_PWM                960
+#define PWM_MAX                 4080                 /* wajib == ARR + 1 timer PWM CubeMX */
+#define DIAG_PWM                (PWM_MAX * 4 / 17)   /* ~23,5% skala PWM (uji satu kanal) */
 
 /* ===================== TARGET RPM & PID RPM (4 roda) =====================*/
 #define RPM_TARGET              80.0f   /* RPM roda untuk manual dan auto */
@@ -35,7 +35,7 @@
 #define PID_KP_LIST             { 3.0f,  6.0f,  4.0f,  6.0f  }   /* PWM per RPM galat        (FL, RL, FR, RR) */
 #define PID_KI_LIST             { 0.0f, 4.0f, 4.0f, 4.0f }   /* PWM per (RPM x detik)    (FL, RL, FR, RR) */
 #define PID_FF_LIST             { 14.0f, 8.0f, 8.0f, 8.0f }   /* feedforward: PWM per RPM (FL, RL, FR, RR) */
-#define PID_OUT_MAX             2400      /* batas PWM keluaran PID (maks 4080) */
+#define PID_OUT_MAX             (PWM_MAX * 10 / 17)  /* batas PWM keluaran PID (~58,8% PWM_MAX) */
 #define PID_I_MAX               1200.0f  /* batas kontribusi integrator (PWM), anti-windup */
 #define TUNE_WHEEL_MASK         0x0F     /* bit0 FL, bit1 RL, bit2 FR, bit3 RR*/
 
@@ -111,7 +111,7 @@
 #define WHEEL_RADIUS_M          0.05f    /* wheel radius (m) for vx_cms kinematics */
 #define TRACK_WIDTH_M           0.30f    /* wheel track width (m) for yaw_rate_dps */
 #define BUMPER_COOLDOWN_MS      1000U    /* minimum interval between cnt_bumper increments */
-#define STALL_PWM_THRESH        800      /* |PWM| threshold considered active drive */
+#define STALL_PWM_THRESH        (PWM_MAX * 10 / 51)  /* ambang |PWM| aktif deteksi stall (~19,6% PWM_MAX) */
 #define STALL_RPM_THRESH        3.0f     /* |RPM| threshold considered stalled under drive */
 #define STALL_HOLD_MS           500U     /* duration before latching STALL fault & cnt_stall */
 

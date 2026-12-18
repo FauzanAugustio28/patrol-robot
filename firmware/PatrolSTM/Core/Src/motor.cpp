@@ -2,15 +2,20 @@
 #include "pwm_arduino.h"
 #include "config.h"
 
-void Motor::init()
+bool Motor::init()
 {
+    /* Pastikan skala PWM_MAX sesuai ARR timer CubeMX sebelum menyalakan PWM */
+    ok_ = (htim_ != nullptr) && ((__HAL_TIM_GET_AUTORELOAD(htim_) + 1U) == (uint32_t)PWM_MAX);
+    stop();
+    if (!ok_) { return false; }
     HAL_TIM_PWM_Start(htim_, chR_);
     HAL_TIM_PWM_Start(htim_, chL_);
-    stop();
+    return true;
 }
 
 void Motor::drive(int16_t pwm)
 {
+    if (!ok_) { return; }
     if (pwm > PWM_MAX)  { pwm = PWM_MAX; }
     if (pwm < -PWM_MAX) { pwm = -PWM_MAX; }
 
@@ -37,5 +42,6 @@ void Motor::stop()
 void Motor::testChannel(bool rpwm, uint16_t pwm)
 {
     stop();
+    if (!ok_) { return; }
     analogWrite(htim_, rpwm ? chR_ : chL_, pwm);
 }

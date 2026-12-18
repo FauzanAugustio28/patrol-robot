@@ -45,6 +45,7 @@ static Bno08x    g_imu;
 static Acs       g_acs;
 
 /* ---------- Status ---------- */
+static bool     g_motorOk      = false;
 static bool     g_netOk        = false;
 static bool     g_everCmd      = false;
 static bool     g_cmdActive    = false;
@@ -305,7 +306,7 @@ static void modeUpdate(const CmdPacket &cmd)
         g_r2Armed = false;
     } else if (r2 && g_r2Armed) {
         g_r2Armed = false;
-        if (g_mode == MODE_MANUAL && (!IMU_ENABLE || g_imOk) && !g_tilt && g_diag == 0) {
+        if (g_mode == MODE_MANUAL && g_motorOk && (!IMU_ENABLE || g_imOk) && !g_tilt && g_diag == 0) {
             g_mode    = MODE_AUTO;
             g_autoYaw = g_imOk ? g_im.yawDeg : 0.0f; /* arah lurus = arah robot saat R2 ditekan */
         }
@@ -472,7 +473,7 @@ static void integrateLowLevelPacket(uint32_t now, bool linkUp, TelemPacket &t)
     }
 #endif
     if (!g_imOk)                    { status |= STATUS_IMU_FAULT; }
-    if (g_tilt || g_stallActive)    { status |= STATUS_MOTOR_FAULT; }
+    if (!g_motorOk || g_tilt || g_stallActive) { status |= STATUS_MOTOR_FAULT; }
 
     t.status_bits = status;
     t.cnt_bumper  = g_cntBumper;
@@ -483,7 +484,10 @@ static void integrateLowLevelPacket(uint32_t now, bool linkUp, TelemPacket &t)
 /* ====================== API untuk main.c ====================== */
 extern "C" void app_init(void)
 {
-    for (int i = 0; i < NUM_WHEEL; i++) { g_motor[i].init(); }
+    g_motorOk = true;
+    for (int i = 0; i < NUM_WHEEL; i++) {
+        if (!g_motor[i].init()) { g_motorOk = false; }
+    }
 
     g_enc[FL].initHw(&htim1, ENC_FL_INVERT);
     g_enc[RL].initSw(ENC_RL_A_GPIO_Port, ENC_RL_A_Pin, ENC_RL_B_Pin, ENC_RL_INVERT);
@@ -548,7 +552,7 @@ extern "C" void app_loop(void)
         } else {
             modeUpdate(cmd);
         }
-        if (!g_cmdEstop && cmd.diag >= 1 && cmd.diag <= 8) {
+        if (!g_cmdEstop && g_motorOk && cmd.diag >= 1 && cmd.diag <= 8) {
             /* Mode tes: pastikan keluar AUTO dan aktifkan hanya satu kanal PWM */
             g_mode = MODE_MANUAL;
             if (g_diag != cmd.diag) {
@@ -621,8 +625,8 @@ extern "C" void app_loop(void)
         if (dtPid > 0.1f) { dtPid = 0.1f; }
         g_tPid = now;
         rpmUpdate(now);
-        if (g_cmdActive && g_diag == 0 && !g_tilt && !g_estopActive) { pidStep(dtPid); }
-        else                                                         { pidIdle(); }
+        if (g_motorOk && g_cmdActive && g_diag == 0 && !g_tilt && !g_estopActive) { pidStep(dtPid); }
+        else                                                                      { pidIdle(); }
     }
 
     /* --- Update ACS758 current sensor (PC2, PC3) --- */
