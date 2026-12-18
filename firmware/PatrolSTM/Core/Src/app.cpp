@@ -99,7 +99,7 @@ static float    g_pidI[NUM_WHEEL] = {0, 0, 0, 0};
 static int8_t   g_sgn[NUM_WHEEL]  = {0, 0, 0, 0};
 static int16_t  g_pwm[NUM_WHEEL]  = {0, 0, 0, 0};
 static int32_t  g_hCnt[NUM_WHEEL][RPM_WINDOW_SAMPLES + 1];
-static uint32_t g_hT[RPM_WINDOW_SAMPLES + 1];
+static uint32_t g_hCyc[RPM_WINDOW_SAMPLES + 1];
 static uint8_t  g_hIdx = 0, g_hFill = 0;
 
 static void iwdgStart(void)
@@ -211,24 +211,27 @@ static void computeTargets(float &tL, float &tR)
 #endif
 }
 
-/* RPM tiap roda dari selisih encoder dalam jendela RPM_WINDOW_SAMPLES x PID_PERIOD_MS */
-static void rpmUpdate(uint32_t now)
+/* RPM tiap roda dari selisih encoder dalam jendela mikrodetik (DWT cycle counter) */
+static void rpmUpdate(void)
 {
-    const uint8_t N = RPM_WINDOW_SAMPLES + 1;
-    uint8_t cur = g_hIdx;
+    const uint8_t  N   = RPM_WINDOW_SAMPLES + 1;
+    const uint8_t  cur = g_hIdx;
+    const uint32_t cyc = DWT->CYCCNT;
     for (int i = 0; i < NUM_WHEEL; i++) {
         g_cnt[i] = g_enc[i].count();
         g_hCnt[i][cur] = g_cnt[i];
     }
-    g_hT[cur] = now;
+    g_hCyc[cur] = cyc;
     if (g_hFill < N) { g_hFill++; }
     if (g_hFill >= 2) {
-        uint8_t  old  = (g_hFill < N) ? 0 : (uint8_t)((cur + 1) % N);
-        uint32_t span = now - g_hT[old];
-        if (span > 0U) {
+        const uint8_t  old     = (g_hFill < N) ? 0 : (uint8_t)((cur + 1) % N);
+        const uint32_t dCyc    = cyc - g_hCyc[old];   /* selisih unsigned aman terhadap wrap 32-bit */
+        const float    cycPerUs = (float)SystemCoreClock / 1.0e6f;
+        const float    span_us  = (cycPerUs > 0.0f) ? ((float)dCyc / cycPerUs) : 0.0f;
+        if (span_us > 0.0f) {
             for (int i = 0; i < NUM_WHEEL; i++) {
                 const int32_t dc = (int32_t)((uint32_t)g_hCnt[i][cur] - (uint32_t)g_hCnt[i][old]);
-                g_rpm[i] = ((float)dc / ENC_COUNTS_PER_REV) * (60000.0f / (float)span);
+                g_rpm[i] = ((float)dc / ENC_COUNTS_PER_REV) * (60.0e6f / span_us);
             }
         }
     }
@@ -484,6 +487,11 @@ static void integrateLowLevelPacket(uint32_t now, bool linkUp, TelemPacket &t)
 /* ====================== API untuk main.c ====================== */
 extern "C" void app_init(void)
 {
+    /* Aktifkan DWT cycle counter sekali untuk timestamp RPM mikrodetik */
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
     g_motorOk = true;
     for (int i = 0; i < NUM_WHEEL; i++) {
         if (!g_motor[i].init()) { g_motorOk = false; }
@@ -624,7 +632,7 @@ extern "C" void app_loop(void)
         float dtPid = (float)(now - g_tPid) * 0.001f;
         if (dtPid > 0.1f) { dtPid = 0.1f; }
         g_tPid = now;
-        rpmUpdate(now);
+        rpmUpdate();
         if (g_motorOk && g_cmdActive && g_diag == 0 && !g_tilt && !g_estopActive) { pidStep(dtPid); }
         else                                                                      { pidIdle(); }
     }
