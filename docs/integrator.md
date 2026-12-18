@@ -124,7 +124,7 @@ Bitmask ini **identik 1:1** antara firmware STM32 ([protocol.h](../firmware/Patr
 | `5` | `0x0020` | `STATUS_IMU_FAULT` | Data IMU tidak valid / timeout (`> imu_timeout_sec`) |
 | `6` | `0x0040` | `STATUS_GPS_FAULT` | Tidak ada fix GPS valid atau timeout (`> gps_timeout_sec`) |
 | `7` | `0x0080` | `STATUS_CAM_FAULT` | Topik deteksi kamera ZED 2i belum diterima atau timeout (`> cam_timeout_sec`) |
-| `8` | `0x0100` | `STATUS_MOTOR_FAULT` | Timeout komunikasi STM32, kemiringan berlebih (`TILT`), atau motor *stall* |
+| `8` | `0x0100` | `STATUS_MOTOR_FAULT` | Ketidakcocokan `ARR + 1 != PWM_MAX` pada `Motor::init()`, timeout komunikasi STM32, kemiringan berlebih (`TILT`), atau motor *stall* |
 | `9` | `0x0200` | `STATUS_PERSON_ALARM` | Kamera mendeteksi `persons_now > 0` pada frame aktif |
 | `10` | `0x0400` | `STATUS_GEOFENCE` | Jarak robot dari koordinat referensi melampaui `geofence_radius_m` (`> 0`) |
 | `11..15` | `0xF800` | *Reserved* | Selalu `0` |

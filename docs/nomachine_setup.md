@@ -35,7 +35,7 @@ flowchart LR
    sudo ufw allow 4000/tcp
    ```
 3. **Koneksi STM32 tidak mengambil *default route*:** Jika Ethernet `eth0` Jetson terhubung ke STM32, pastikan profil jaringan dibuat via `sudo ./scripts/setup_stm32_net.sh eth0` (`ipv4.never-default yes`) agar koneksi Wi-Fi/USB dan sesi NoMachine tidak terputus.
-4. **Setup awal `patrol_ws` di Jetson:** Repositori sudah di-clone ke `~/patrol_ws` dan image Docker `patrol-ros2:humble` sudah dibuild (lihat [README.md — Bagian 4A](../README.md#a-setup-awal-di-jetson-agx-xavier-docker-hemat-emmc)).
+4. **Setup awal `patrol_ws` di Jetson:** Repositori sudah di-clone ke `~/patrol_ws` dan image Docker `patrol-ros2:humble` sudah dibuild (lihat [README.md](../README.md) dan [docs/REFERENCE.md](REFERENCE.md)).
 
 ---
 
@@ -146,7 +146,7 @@ cd ~/patrol_ws
 git pull origin main
 ```
 
-> **Mode Offline (di lapangan tanpa internet):** Sinkronkan folder `src/` langsung dari Laptop via kabel USB-C menggunakan `rsync -avz ~/patrol_ws/src/ <jetson_user>@192.168.55.1:~/patrol_ws/src/` (lihat [README.md — Bagian 6C](../README.md#c-alur-update-kode-tuning-parameter-dan-flash-stm32)).
+> **Mode Offline (di lapangan tanpa internet):** Sinkronkan folder `src/` langsung dari Laptop via kabel USB-C menggunakan `rsync -avz ~/patrol_ws/src/ <jetson_user>@192.168.55.1:~/patrol_ws/src/` (lihat [docs/REFERENCE.md](REFERENCE.md)).
 
 ### B. Masuk Environment ROS 2 / Docker & Izin X11 GUI
 
